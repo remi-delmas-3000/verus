@@ -151,6 +151,7 @@ impl<T: ?Sized> PCell<T> {
 
     #[inline(always)]
     #[verifier::external_body]
+    #[verifier::trusted_loan_dependency(perm)]
     pub fn borrow<'a>(&'a self, Tracked(perm): Tracked<&'a PointsTo<T>>) -> (v: &'a T)
         requires
             self.id() == perm.id(),
@@ -165,6 +166,7 @@ impl<T: ?Sized> PCell<T> {
 
     #[inline(always)]
     #[verifier::external_body]
+    #[verifier::trusted_loan_dependency(perm)]
     pub fn borrow_mut<'a>(&'a self, Tracked(perm): Tracked<&'a mut PointsTo<T>>) -> (v: &'a mut T)
         requires
             self.id() == perm.id(),

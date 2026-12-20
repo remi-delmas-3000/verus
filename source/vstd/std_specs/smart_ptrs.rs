@@ -20,6 +20,15 @@ pub assume_specification<T>[ Box::<T>::new ](t: T) -> (v: Box<T>)
         *v == t,
 ;
 
+// The shared observations also admit unsized pointees. This value contract
+// supplies no physical origin or allocation effect to the loan checker.
+pub assume_specification<'a, T: ?Sized, A: Allocator + 'a>[ Box::<T, A>::leak ](
+    b: Box<T, A>,
+) -> (r: &'a mut T)
+    ensures
+        &*r == &*b,
+;
+
 pub assume_specification<T: core::default::Default>[ <Box<
     T,
 > as core::default::Default>::default ]() -> (res: Box<T>)

@@ -243,6 +243,7 @@ pub assume_specification<T, A: Allocator>[ Vec::<T, A>::clear ](vec: &mut Vec<T,
         final(vec).view() == Seq::<T>::empty(),
 ;
 
+#[verifier::trusted_loan_container_transfer(vec_slice)]
 pub assume_specification<T, A: Allocator>[ Vec::<T, A>::as_slice ](vec: &Vec<T, A>) -> (slice: &[T])
     ensures
         slice@ == vec@,
@@ -268,6 +269,7 @@ pub assume_specification<T, A: Allocator>[ Vec::<T, A>::as_mut_slice ](vec: &mut
     no_unwind
 ;
 
+#[verifier::trusted_loan_container_transfer(vec_slice)]
 pub assume_specification<T, A: Allocator>[ <Vec<T, A> as core::ops::Deref>::deref ](
     vec: &Vec<T, A>,
 ) -> (slice: &[T])

@@ -121,6 +121,60 @@ fn get_ctor_print_style(variant_def: &rustc_middle::ty::VariantDef) -> CtorPrint
     }
 }
 
+/// A frozen struct with no type or const parameters has one layout on this
+/// target. Region parameters do not affect field offsets or the byte extent.
+fn frozen_loan_layout<'tcx>(
+    ctxt: &Context<'tcx>,
+    def_id: rustc_span::def_id::DefId,
+    variant: &Variant,
+) -> Option<Arc<vir::ast::LoanLayout>> {
+    let tcx = ctxt.tcx;
+    let generics = tcx.generics_of(def_id);
+    if tcx.def_kind(def_id) != rustc_hir::def::DefKind::Struct || generics.parent_count != 0
+        || !generics.own_params.iter().all(|p| matches!(p.kind, rustc_middle::ty::GenericParamDefKind::Lifetime))
+        || !variant.fields.iter().all(|f| f.a.1 == Mode::Exec) {
+        return None;
+    }
+    let adt = tcx.adt_def(def_id);
+    let rust_fields = &adt.non_enum_variant().fields;
+    if adt.destructor(tcx).is_some() || adt.repr().packed() || variant.fields.len() != rust_fields.len() {
+        return None;
+    }
+    let env = TypingEnv::fully_monomorphized();
+    let ty = tcx.try_normalize_erasing_regions(env, tcx.type_of(def_id).instantiate_identity()).ok()?;
+    let layout = tcx.layout_of(env.as_query_input(ty)).ok()?;
+    if !layout.is_sized() || !ty.is_freeze(tcx, env) { return None; }
+    let mut fields = Vec::with_capacity(rust_fields.len());
+    for (i, (field, rf)) in variant.fields.iter().zip(rust_fields.iter()).enumerate() {
+        if field.name != field_ident_from_rust(&rf.ident(tcx).as_str()) { return None; }
+        let field_ty = tcx.try_normalize_erasing_regions(env, tcx.type_of(rf.did).instantiate_identity()).ok()?;
+        let field_layout = tcx.layout_of(env.as_query_input(field_ty)).ok()?;
+        fields.push((field.name.clone(), layout.fields.offset(i).bytes(), field_layout.size.bytes()));
+    }
+    Some(Arc::new(vir::ast::LoanLayout {
+        size: layout.size.bytes(),
+        is_copy: tcx.type_is_copy_modulo_regions(env, ty),
+        fields,
+    }))
+}
+
+/// Admit imported offsets only if this rustc invocation agrees with every
+/// field of the layout supplied by the provider.
+pub(crate) fn confirmed_loan_layouts(ctxt: &Context, krate: &vir::ast::Krate) -> HashMap<Dt, Arc<vir::ast::LoanLayout>> {
+    let names = ctxt.name_def_id_map.borrow();
+    krate.datatypes.iter().filter_map(|d| {
+        let saved = d.x.loan_layout.as_ref()?;
+        let Dt::Path(path) = &d.x.name else { return None };
+        let id = *names.get(path)?;
+        if !id.is_local() {
+            let [variant] = d.x.variants.as_slice() else { return None };
+            let observed = frozen_loan_layout(ctxt, id, variant)?;
+            if observed != *saved { return None; }
+        }
+        Some((d.x.name.clone(), saved.clone()))
+    }).collect()
+}
+
 pub(crate) fn check_item_struct<'tcx>(
     ctxt: &Context<'tcx>,
     vir: &mut KrateX,
@@ -188,9 +242,18 @@ pub(crate) fn check_item_struct<'tcx>(
         )?;
         (variant, DatatypeTransparency::WhenVisible(inner_vis))
     };
-    let variants = Arc::new(vec![variant]);
     let mode = get_mode(Mode::Exec, attrs);
+    let loan_layout = if ctxt.cmd_line_args.check_loans
+        && mode == Mode::Exec
+        && !vattrs.external_body
+    {
+        frozen_loan_layout(ctxt, def_id, &variant)
+    } else {
+        None
+    };
+    let variants = Arc::new(vec![variant]);
     let datatype = DatatypeX {
+        loan_layout,
         name: Dt::Path(path),
         proxy: None,
         visibility,
@@ -281,6 +344,7 @@ pub(crate) fn check_item_enum<'tcx>(
     vir.datatypes.push(ctxt.spanned_new(
         span,
         DatatypeX {
+            loan_layout: None,
             name: Dt::Path(path),
             proxy: None,
             visibility,
@@ -385,6 +449,7 @@ pub(crate) fn check_item_union<'tcx>(
     vir.datatypes.push(ctxt.spanned_new(
         span,
         DatatypeX {
+            loan_layout: None,
             name: Dt::Path(path),
             proxy: None,
             visibility,
@@ -701,6 +766,7 @@ pub(crate) fn check_item_external<'tcx>(
         let variants = Arc::new(vec![variant]);
         let visibility = external_item_visibility;
         let datatype = DatatypeX {
+            loan_layout: None,
             name: Dt::Path(path),
             proxy,
             visibility,
@@ -739,6 +805,7 @@ pub(crate) fn check_item_external<'tcx>(
         let variants = Arc::new(vec![variant]);
         let visibility = external_item_visibility;
         let datatype = DatatypeX {
+            loan_layout: None,
             name: Dt::Path(path),
             proxy,
             visibility,
@@ -790,6 +857,7 @@ pub(crate) fn check_item_external<'tcx>(
         let visibility = external_item_visibility;
 
         let datatype = DatatypeX {
+            loan_layout: None,
             name: Dt::Path(path),
             proxy,
             visibility,

@@ -348,6 +348,9 @@ pub struct Verifier {
     dep_tracker: Option<crate::cargo_verus_dep_tracker::DepTracker>,
     import_virs_via_cargo: Option<Vec<(String, String)>>,
     export_vir_path_via_cargo: Option<std::path::PathBuf>,
+    /// The ordinary export runs before borrow checking and SMT. Keep the
+    /// exportable VIR until the compiler can attest a proved monitor effect.
+    pending_loan_export: Option<(crate::import_export::CrateMetadata, Krate)>,
     pub(crate) compile: bool,
     /// Only set by Verus's own tests (see `--internal-test-mode` in main.rs)
     pub allow_hand_written_internal_attrs: bool,
@@ -372,18 +375,27 @@ pub struct Verifier {
 
 #[derive(serde::Serialize, Clone)]
 pub struct FuncDetails {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub physical_loans: Option<vir::loan_check::PhysicalCoverage>,
     pub obligation_proof_notes: HashSet<String>,
     pub failed_proof_notes: HashSet<String>,
 }
 
 impl Default for FuncDetails {
     fn default() -> Self {
-        Self { obligation_proof_notes: Default::default(), failed_proof_notes: Default::default() }
+        Self {
+            physical_loans: None,
+            obligation_proof_notes: Default::default(),
+            failed_proof_notes: Default::default(),
+        }
     }
 }
 
 impl FuncDetails {
     fn absorb(&mut self, other: Self) {
+        if other.physical_loans.is_some() {
+            self.physical_loans = other.physical_loans;
+        }
         self.obligation_proof_notes.extend(other.obligation_proof_notes);
         self.failed_proof_notes.extend(other.failed_proof_notes);
     }
@@ -546,6 +558,7 @@ impl Verifier {
             via_cargo_args,
             import_virs_via_cargo: None,
             export_vir_path_via_cargo: None,
+            pending_loan_export: None,
             compile,
             allow_hand_written_internal_attrs: false,
 
@@ -597,6 +610,7 @@ impl Verifier {
             dep_tracker: None,
             import_virs_via_cargo: self.import_virs_via_cargo.clone(),
             export_vir_path_via_cargo: self.export_vir_path_via_cargo.clone(),
+            pending_loan_export: None,
             compile: self.compile,
             allow_hand_written_internal_attrs: self.allow_hand_written_internal_attrs,
 
@@ -1431,6 +1445,10 @@ impl Verifier {
                 vir::assoc_types_to_air::assoc_type_impls_to_air(ctx, &krate.assoc_type_impls),
             ),
             CommandBatch::new(
+                "Dyn-Projections",
+                vir::traits::dyn_projection_axioms(ctx, &krate.traits),
+            ),
+            CommandBatch::new(
                 "Opaque-Type-Constructors",
                 vir::opaque_type_to_air::opaque_types_to_air(ctx, &krate.opaque_types),
             ),
@@ -1963,6 +1981,7 @@ impl Verifier {
             bucket_id.function(),
             true,
             true,
+            None,
         );
         let vir::prune::PruneInfo {
             mono_abstract_datatypes,
@@ -2007,6 +2026,28 @@ impl Verifier {
             &self.get_bucket(bucket_id).funs,
             &pruned_krate,
         )?;
+        if self.args.log_args.log_vir_sst_json {
+            fn json_node(node: sise::TreeNode) -> serde_json::Value {
+                match node {
+                    sise::TreeNode::Atom(atom) => serde_json::Value::String(atom),
+                    sise::TreeNode::List(children) => {
+                        serde_json::Value::Array(children.into_iter().map(json_node).collect())
+                    }
+                }
+            }
+            let file = self.create_log_file(Some(&bucket_id), "-sst.json")?;
+            let functions: Vec<_> = krate_sst
+                .functions
+                .iter()
+                .map(|f| json_node(vir::printer::function_sst_node(f)))
+                .collect();
+            let datatypes: Vec<_> = krate_sst.datatypes.iter()
+                .map(|d| json_node(vir::printer::datatype_sst_node(d)))
+                .collect();
+            let data = serde_json::json!({ "schema": 1, "functions": functions, "datatypes": datatypes });
+            serde_json::to_writer(file, &data)
+                .map_err(|e| error(format!("writing SST JSON: {e}")))?;
+        }
         if self.args.log_all || self.args.log_args.log_vir_sst {
             let mut file =
                 self.create_log_file(Some(&bucket_id), crate::config::VIR_SST_FILE_SUFFIX)?;
@@ -2655,6 +2696,45 @@ impl Verifier {
         Ok(())
     }
 
+    fn export_verified_loan_effects(&mut self) -> Result<(), VirErr> {
+        let Some((metadata, mut krate)) = self.pending_loan_export.take() else { return Ok(()) };
+        let mut updated = krate.functions.iter().any(|f| f.x.visibility.is_public()
+            && f.x.attrs.loan_signature.as_ref().and_then(|s| s.retained.as_ref())
+                .is_some_and(|d| !d.trusted));
+        let details = self.func_details.lock().unwrap();
+        for f in &mut Arc::make_mut(&mut krate).functions {
+            if !f.x.visibility.is_public() {
+                continue;
+            }
+            let Some(status) = details
+                .get(&f.x.name)
+                .and_then(|d| d.physical_loans.as_ref())
+            else {
+                continue;
+            };
+            if let Some(sig) = &mut Arc::make_mut(&mut Arc::make_mut(f).x.attrs).loan_signature {
+                if let Some(effect) = status.scalar_effect() {
+                    Arc::make_mut(sig).scalar_loan_effect = Some(effect);
+                    updated = true;
+                } else if matches!(status, vir::loan_check::PhysicalCoverage::ValueCalleePreservesMonitor) {
+                    Arc::make_mut(sig).monitor_preservation = vir::ast::LoanMonitorPreservation::Checked;
+                    updated = true;
+                }
+            }
+        }
+        drop(details);
+        if updated {
+            crate::import_export::export_crate(
+                &self.args,
+                &self.export_vir_path_via_cargo,
+                metadata,
+                krate,
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify_crate<'tcx>(
         &mut self,
         compiler: &Compiler,
@@ -2838,11 +2918,20 @@ impl Verifier {
             crate_id: spans.local_crate.as_u64(),
             original_files: spans.local_files.clone(),
         };
+        if (self.args.check_loans || self.args.vstd == crate::config::Vstd::IsVstd)
+            && !self.args.no_verify
+            && !self.args.no_lifetime
+            && crate::driver::is_verifying_entire_crate(self)
+            && (self.args.export.is_some() || self.export_vir_path_via_cargo.is_some())
+        {
+            self.pending_loan_export = Some((crate_metadata.clone(), local_crate.clone()));
+        }
         crate::import_export::export_crate(
             &self.args,
             &self.export_vir_path_via_cargo,
             crate_metadata,
             local_crate.clone(),
+            false,
         )
         .map_err(map_err_diagnostics)?;
 
@@ -3420,6 +3509,15 @@ impl VerifierCallbacksEraseMacro {
             }
         }
         for err in std::mem::take(&mut *self.verifier.deferred_errors.lock().unwrap()) {
+            reporter.report_as(&err.to_any(), MessageLevel::Error);
+            self.verifier.encountered_vir_error = true;
+        }
+        if self.verifier.count_errors == 0
+            && !self.verifier.encountered_error
+            && !self.verifier.encountered_vir_error
+            && compiler.sess.dcx().has_errors().is_none()
+            && let Err(err) = self.verifier.export_verified_loan_effects()
+        {
             reporter.report_as(&err.to_any(), MessageLevel::Error);
             self.verifier.encountered_vir_error = true;
         }

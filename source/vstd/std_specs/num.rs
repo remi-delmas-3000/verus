@@ -94,6 +94,7 @@ macro_rules! num_specs {
             pub assume_specification[<$uN as PartialOrd<$uN>>::ge](x: &$uN, y: &$uN) -> bool;
 
             #[verifier::allow_in_spec]
+            #[verifier::trusted_loan_preserves_monitor]
             #[cfg(not(verus_verify_core))]
             pub assume_specification[<$uN>::wrapping_add](x: $uN, y: $uN) -> $uN
                 returns $mod_u::wrapping_add(x, y)
@@ -372,6 +373,7 @@ macro_rules! num_specs {
             pub assume_specification[<$iN as PartialOrd<$iN>>::ge](x: &$iN, y: &$iN) -> bool;
 
             #[verifier::allow_in_spec]
+            #[verifier::trusted_loan_preserves_monitor]
             #[cfg(not(verus_verify_core))]
             pub assume_specification[<$iN>::wrapping_add](x: $iN, y: $iN) -> $iN
                 returns $mod_i::wrapping_add(x, y)

@@ -585,12 +585,86 @@ test_verify_one_file! {
 }
 
 test_verify_one_file! {
-    #[test] dyn_unsupported2 verus_code! {
+    #[test] dyn_fn_unit_supported verus_code! {
+        use vstd::prelude::*;
         trait T {}
         fn test(d: &dyn Fn() -> ()) {
         }
-    } => Err(err) => assert_vir_error_msg(err, "Verus does not currently support dyn with more than one trait")
+    } => Ok(())
 }
+
+test_verify_one_file! {
+    // dyn Fn(A) -> B binds FnOnce::Output, an associated type of a supertrait
+    #[test] dyn_fn_call verus_code! {
+        use vstd::prelude::*;
+        fn apply(f: &dyn Fn(u64) -> u64, x: u64) -> (r: u64)
+            requires f.requires((x,)),
+            ensures f.ensures((x,), r),
+        {
+            f(x)
+        }
+        fn boxed(b: Box<dyn Fn(u64) -> u64>, x: u64) -> (r: u64)
+            requires b.requires((x,)),
+            ensures b.ensures((x,), r),
+        {
+            b(x)
+        }
+        fn call_once(f: Box<dyn FnOnce(u64) -> u64>, x: u64) -> (r: u64)
+            requires f.requires((x,)),
+            ensures f.ensures((x,), r),
+        {
+            f(x)
+        }
+        fn test() {
+            let g = |y: u64| -> (r: u64) requires y < 100 ensures r == y + 1 { y + 1 };
+            let r = apply(&g, 3);
+            assert(r == 4);
+            let c = |y: u64| -> (r: u64) requires y < 10 ensures r == 3 * y { 3 * y };
+            let bx: Box<dyn Fn(u64) -> u64> = Box::new(c);
+            let t = boxed(bx, 2);
+            assert(t == 6);
+            let d = |y: u64| -> (r: u64) requires y < 10 ensures r == y + 2 { y + 2 };
+            let b: Box<dyn FnOnce(u64) -> u64> = Box::new(d);
+            let u = call_once(b, 1);
+            assert(u == 3);
+        }
+    } => Ok(())
+}
+
+test_verify_one_file! {
+    #[test] dyn_fn_wrong_result verus_code! {
+        use vstd::prelude::*;
+        fn apply(f: &dyn Fn(u64) -> u64, x: u64) -> (r: u64)
+            requires f.requires((x,)),
+            ensures f.ensures((x,), r),
+        {
+            f(x)
+        }
+        fn test() {
+            let g = |y: u64| -> (r: u64) requires y < 100 ensures r == y + 1 { y + 1 };
+            let r = apply(&g, 3);
+            assert(r == 5); // FAILS
+        }
+    } => Err(err) => assert_one_fails(err)
+}
+
+test_verify_one_file! {
+    #[test] dyn_fn_precondition verus_code! {
+        use vstd::prelude::*;
+        fn test(f: &dyn Fn(u64) -> u64) {
+            f(3); // FAILS
+        }
+    } => Err(err) => assert_one_fails(err)
+}
+
+test_verify_one_file! {
+    // dyn Fn types with different Output bindings are distinct types
+    #[test] dyn_fn_distinct_outputs_sound verus_code! {
+        use vstd::prelude::*;
+        proof fn no_false(a: &dyn Fn(u64) -> u64, b: &dyn Fn(u64) -> bool) {
+            assert(false); // FAILS
+        }
+    } => Err(err) => assert_one_fails(err)}
 
 test_verify_one_file! {
     #[test] test_dyn2 verus_code! {
@@ -1191,4 +1265,63 @@ test_verify_one_file! {
     #[test] dyn_auto_traits_unsupported verus_code! {
         fn test(x: &(dyn Send + Sync)) {}
     } => Err(err) => assert_vir_error_msg(err, "dyn without a principal trait")
+}
+
+
+// Ported from tautschnig/verus 3a4c236b (dyn associated-type bindings). Its tests whose
+// trait specifications use Self::Assoc are omitted: upstream #3052 rejects them.
+
+
+
+// dyn Trait<Assoc = T>: the binding is part of the dyn type's identity
+
+const DYN_PROJ_COMMON: &str = verus_code_str! {
+    trait Producer {
+        type Item;
+        spec fn peek(&self) -> Self::Item;
+        fn next(&self) -> (r: Self::Item)
+            ensures r == self.peek();
+    }
+    struct Ones;
+    impl Producer for Ones {
+        type Item = u64;
+        spec fn peek(&self) -> u64 { 1 }
+        fn next(&self) -> (r: u64) ensures r == self.peek() { 1 }
+    }
+    struct Twos;
+    impl Producer for Twos {
+        type Item = u64;
+        spec fn peek(&self) -> u64 { 2 }
+        fn next(&self) -> (r: u64) ensures r == self.peek() { 2 }
+    }
+    struct Flags;
+    impl Producer for Flags {
+        type Item = bool;
+        spec fn peek(&self) -> bool { true }
+        fn next(&self) -> (r: bool) ensures r == self.peek() { true }
+    }
+};
+
+
+
+
+
+
+test_verify_one_file! {
+    // A dyn value's typing (has_type) is established by the to_dyn coercion, which also
+    // makes facts about collections of dyn values available (Vec::push postconditions).
+    #[test] dyn_vec_push_len verus_code! {
+        use vstd::prelude::*;
+        trait Shape { spec fn area(&self) -> int; }
+        struct Sq(u64);
+        impl Shape for Sq { spec fn area(&self) -> int { self.0 as int } }
+        fn test() {
+            let s1 = Sq(1);
+            let mut v: Vec<&dyn Shape> = Vec::new();
+            let a: &dyn Shape = &s1;
+            v.push(a);
+            assert(v@.len() == 1);
+            assert(v@[0] == a);
+        }
+    } => Ok(())
 }

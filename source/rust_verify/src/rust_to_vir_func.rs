@@ -277,6 +277,8 @@ fn handle_autospec<'tcx>(
                 outer_ret: spec_ret_param,
                 item_kind: ItemKind::Function,
                 attrs: Arc::new(FunctionAttrsX {
+                    loan_static_id: None,
+                    loan_signature: None,
                     inline: false,
                     broadcast_forall: false,
                     broadcast_forall_only: false,
@@ -1575,6 +1577,8 @@ fn make_attributes<'tcx>(
         );
     }
     let fattrs = FunctionAttrsX {
+        loan_static_id: None,
+        loan_signature: None,
         inline: vattrs.inline,
         no_auto_trigger: vattrs.no_auto_trigger,
         broadcast_forall: vattrs.broadcast_forall,
@@ -2251,6 +2255,63 @@ pub(crate) fn check_item_fn<'tcx>(
         matches!(kind, FunctionKind::TraitMethodDecl { has_default: false, .. }),
         is_drop,
     )?;
+    if vattrs.trusted_loan_preserves_monitor
+        && (external_id.is_none() || !matches!(sig.sig, FnOrConstSigEnum::Fn(_))
+            || !vir::loan_check::scalar_value_signature(&kind, mode, &typ_params, &params, &ret))
+    {
+        return err_span(sig.span, "trusted_loan_preserves_monitor requires an external function specification with a concrete, by-value scalar signature");
+    }
+    if matches!(sig.sig, FnOrConstSigEnum::Fn(_)) {
+        let signature_id = external_id.unwrap_or(id);
+        let mut summary = crate::loan_signature::record(ctxt.tcx, signature_id);
+        if vattrs.trusted_loan_preserves_monitor {
+            summary.monitor_preservation = vir::ast::LoanMonitorPreservation::TrustedExternal;
+        }
+        if let Some(transfer) = vattrs.trusted_loan_container_transfer {
+            let admitted = if transfer.is_tracked_map() {
+                mode == Mode::Proof && vattrs.external_body && params.first().is_some_and(|p| p.x.mode == Mode::Proof)
+                    && params.get(1).is_some_and(|p| p.x.mode == Mode::Spec)
+                    && match transfer {
+                        vir::ast::LoanContainerTransfer::TrackedMapInsert =>
+                            params.get(2).is_some_and(|p| p.x.mode == Mode::Proof),
+                        _ => ret.x.mode == Mode::Proof,
+                    }
+            } else {
+                external_id.is_some() && mode == Mode::Exec
+            };
+            if !admitted || !crate::loan_signature::container_transfer_matches(ctxt.tcx, id, transfer) {
+                return err_span(sig.span, "trusted_loan_container_transfer requires an external specification with the matching container signature and modes");
+            }
+            summary.container_transfer = Some(transfer);
+        }
+        if let Some(name) = &vattrs.trusted_loan_dependency {
+            if !vattrs.external_body {
+                return err_span(
+                    sig.span,
+                    "trusted_loan_dependency requires an explicit external_body",
+                );
+            }
+            let Some(index) = params.iter().position(|p| p.x.name.0.as_str() == name) else {
+                return err_span(sig.span, format!("unknown resource parameter `{name}`"));
+            };
+            let p = &params[index].x;
+            if !(p.mode == Mode::Proof || matches!(p.unwrapped_info, Some((Mode::Proof, _))))
+                || !vir::loan_check::is_borrowed_resource_type(&p.typ)
+            {
+                return err_span(
+                    sig.span,
+                    "the retained resource must be a borrowed tracked parameter",
+                );
+            }
+            summary.retained = Some(vir::ast::LoanDependency {
+                parameter: index,
+                fields: Vec::new(),
+                trusted: true,
+                through_pointer: None,
+            });
+        }
+        Arc::make_mut(&mut fattrs).loan_signature = Some(Arc::new(summary));
+    }
     if external_id.is_some() && external_id == ctxt.tcx.lang_items().new_unchecked_fn() {
         Arc::make_mut(&mut fattrs).is_pin_new_unchecked = true;
     }
@@ -3471,6 +3532,18 @@ pub(crate) fn check_item_const_or_static<'tcx>(
         false,
         false,
     )?;
+
+    let mut fattrs = fattrs;
+    if !vattrs.external_body
+        && matches!(ctxt.tcx.def_kind(id), rustc_hir::def::DefKind::Static {
+            mutability: rustc_hir::Mutability::Not, nested: false, ..
+        })
+        && !ctxt.tcx.is_thread_local_static(id)
+    {
+        let hash = ctxt.tcx.def_path_hash(id);
+        Arc::make_mut(&mut fattrs).loan_static_id =
+            Some((hash.stable_crate_id().as_u64(), hash.local_hash().as_u64()));
+    }
 
     let pre_header = get_pre_header(ctxt, &[], &CheckItemFnEither::BodyId(body_id), is_async)?;
 

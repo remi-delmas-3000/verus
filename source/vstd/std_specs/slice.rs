@@ -587,6 +587,7 @@ pub assume_specification<'a, T>[ <[T]>::iter_mut ](slice: &'a mut [T]) -> (iter:
         IteratorSpec::decrease(&iter) is Some,
 ;
 
+#[verifier::trusted_loan_container_transfer(slice_element)]
 pub assume_specification<T> [ <[T]>::first ](slice: &[T]) -> (res: Option<&T>)
     ensures
         slice.len() == 0 ==> res.is_none(),
@@ -594,6 +595,7 @@ pub assume_specification<T> [ <[T]>::first ](slice: &[T]) -> (res: Option<&T>)
     no_unwind
 ;
 
+#[verifier::trusted_loan_container_transfer(slice_element)]
 pub assume_specification<T> [ <[T]>::last ](slice: &[T]) -> (res: Option<&T>)
     ensures
         slice.len() == 0 ==> res.is_none(),

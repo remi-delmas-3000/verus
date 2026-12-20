@@ -290,7 +290,45 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 /// Some inputs needed for the resolution analysis
+/// Physical borrows elided by the frontend's value-preserving place simplification.
+#[derive(Clone)]
+pub enum ElidedMutBorrows {
+    /// In execution order, all designate the same evaluated place as the outer borrow.
+    SamePlace(Vec<Span>),
+    /// A dereference or field projection intervenes, or the inner borrow is mode dependent.
+    NeedsLowering,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct CapturedPlace {
+    pub local: VarIdent,
+    pub fields: Vec<Ident>,
+}
+
+/// A function-item-to-pointer coercion whose target has implied bounds that the
+/// pointer type does not carry (rust#25860). Recorded by the frontend at the
+/// `ToDyn` expression; discharged by the loan pass at each call through the pointer.
+#[derive(Clone, Debug)]
+pub struct PointerCoercion {
+    pub target: Fun,
+    /// The target's dropped implied bounds, rendered, e.g. "'inp: 'out".
+    pub dropped: Vec<String>,
+    /// The per-call side conditions over the pointer's regions, e.g. "for<'x> 'x: 'long".
+    pub conditions: Vec<String>,
+    /// For each condition `'u: 'l` with `'u` at argument `i` and `'l` at the result:
+    /// the result of every call through the pointer derives from argument `i`.
+    pub edges: Vec<usize>,
+}
+
 pub struct ResolutionInfo {
+    /// Coercions keyed by the AstId of their `ToDyn` expression.
+    pub pointer_coercions: HashMap<AstId, PointerCoercion>,
+    /// Calls that checker A lowered as a direct call of the known target.
+    pub direct_calls: HashSet<AstId>,
+    /// Non-Copy places captured by value and used in an ownership-sensitive mode.
+    pub closure_moves: HashMap<AstId, Vec<CapturedPlace>>,
+    pub elided_mut_borrows: HashMap<AstId, ElidedMutBorrows>,
+    pub(crate) retained_joins: HashMap<AstId, bool>,
     pub(crate) read_kind_finals: ReadKindFinals,
     pub(crate) typ_inv_info: crate::modes::TypeInvInfo,
     pub(crate) var_modes: HashMap<VarIdent, Mode>,
@@ -1588,7 +1626,7 @@ impl<'a> Builder<'a> {
                     Maybe::Some((ComputedPlaceTyped::Exact(fpt), bb))
                 }
             }
-            PlaceX::ModeUnwrap(p, ModeWrapperMode::Proof) => {
+            PlaceX::DerefValue(_, _, p) | PlaceX::ModeUnwrap(p, ModeWrapperMode::Proof) => {
                 // As usual we just ignore Tracked (kinda like Box)
                 self.build_place_typed(p, bb, typ_invs)
             }
@@ -2776,7 +2814,9 @@ impl<'a> LocalCollection<'a> {
                 })
             }
             PlaceX::Temporary(..) => None,
-            PlaceX::ModeUnwrap(p, ModeWrapperMode::Proof) => self.try_get_flattened_place_rec(p),
+            PlaceX::ModeUnwrap(p, ModeWrapperMode::Proof) | PlaceX::DerefValue(_, _, p) => {
+                self.try_get_flattened_place_rec(p)
+            }
             PlaceX::ModeUnwrap(_, ModeWrapperMode::Spec) => None,
             PlaceX::WithExpr(..) | PlaceX::UserDefinedTypInvariantObligation(..) => {
                 panic!("Verus Internal Error: unexpected place");
@@ -4079,7 +4119,9 @@ fn condition_on_enum_variants(
 ) -> Expr {
     match &place.x {
         PlaceX::Local(_l) => bool_expr.clone(),
-        PlaceX::DerefMut(p) => condition_on_enum_variants(bool_expr, p, datatypes),
+        PlaceX::DerefMut(p) | PlaceX::DerefValue(_, _, p) => {
+            condition_on_enum_variants(bool_expr, p, datatypes)
+        }
         PlaceX::Index(p, _, ArrayKind::Array, _) => {
             condition_on_enum_variants(bool_expr, p, datatypes)
         }

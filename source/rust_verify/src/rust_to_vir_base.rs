@@ -1330,51 +1330,72 @@ pub(crate) fn mid_ty_to_vir_ghost<'tcx>(
             // have different type ids, as they are different types in Rust. Verus does not
             // otherwise reason about auto traits (as for the auto-trait bounds of generics,
             // which `check_generic_bound` drops).
+            // What remains must be exactly one principal trait, plus the bindings of that
+            // trait's associated types (`dyn Trait<Assoc = T>`), which Rust requires for every
+            // associated type not gated behind `where Self: Sized`. The bindings become part
+            // of the VIR dyn type (see `TypX::Dyn`), sorted by associated-type name.
             let mut auto_traits: Vec<vir::ast::AutoTrait> = Vec::new();
-            let mut non_auto = Vec::new();
+            let mut principal: Option<rustc_middle::ty::ExistentialTraitRef<'tcx>> = None;
+            let mut bindings: Vec<(vir::ast::Ident, Typ)> = Vec::new();
             for pred in preds.iter() {
                 match pred.skip_binder() {
                     ExistentialPredicate::AutoTrait(def_id) => match auto_trait_of(tcx, def_id) {
                         Some(a) => auto_traits.push(a),
                         None => unsupported_err!(span, "dyn with this auto trait"),
                     },
-                    _ => non_auto.push(pred),
+                    ExistentialPredicate::Trait(trait_ref) => {
+                        if principal.is_some() {
+                            unsupported_err!(span, "dyn with more than one trait");
+                        }
+                        principal = Some(trait_ref);
+                    }
+                    ExistentialPredicate::Projection(proj) => {
+                        let assoc_item = tcx.associated_item(proj.def_id);
+                        let name = Arc::new(assoc_item.name().to_string());
+                        // The associated type may be declared by a supertrait of the
+                        // principal trait (`dyn Fn(A) -> B` binds `FnOnce::Output`); VIR
+                        // resolves the declaring trait by name (vir::traits::find_assoc_typ_owner).
+                        let bound_ty = match proj.term.kind() {
+                            rustc_middle::ty::TermKind::Ty(t) => t,
+                            rustc_middle::ty::TermKind::Const(_) => {
+                                unsupported_err!(span, "dyn with associated const binding");
+                            }
+                        };
+                        let (bound_typ, _) = t_rec(&bound_ty)?;
+                        bindings.push((name, bound_typ));
+                    }
                 }
             }
-            if non_auto.is_empty() {
+            let Some(trait_ref) = principal else {
                 unsupported_err!(span, "dyn without a principal trait");
-            }
-            if non_auto.len() != 1 {
-                unsupported_err!(span, "dyn with more than one trait");
-            }
-            let dyn_typ = match non_auto[0].skip_binder() {
-                ExistentialPredicate::Trait(trait_ref) => {
-                    let trait_did = trait_ref.def_id;
-                    let args = trait_ref.args;
-                    let trait_path =
-                        def_id_to_vir_path(tcx, verus_items, trait_did, None::<&mut HashMap<_, _>>);
-                    let self_arg = GenericArg::from(*ty);
-                    let mut ty_args_with_self = vec![self_arg];
-                    ty_args_with_self.extend(args.into_iter());
-                    let args_with_self = tcx.mk_args(&ty_args_with_self);
-                    let typ_args = mk_typ_args(&args)?;
-                    let typ_args = typ_args.into_iter().map(|(t, _)| t).collect();
-                    let impl_paths = get_impl_paths(
-                        tcx,
-                        verus_items,
-                        param_env_src,
-                        trait_did,
-                        args_with_self,
-                        None,
-                        span,
-                    )?;
-                    Arc::new(TypX::Dyn(trait_path, Arc::new(typ_args), impl_paths))
-                }
-                ExistentialPredicate::Projection(_) => {
-                    unsupported_err!(span, "dyn with projections");
-                }
-                ExistentialPredicate::AutoTrait(_) => unreachable!(),
             };
+            bindings.sort_by(|(x, _), (y, _)| x.cmp(y));
+            for w in bindings.windows(2) {
+                if w[0].0 == w[1].0 {
+                    unsupported_err!(span, "dyn with a repeated associated type binding");
+                }
+            }
+            let trait_did = trait_ref.def_id;
+            let args = trait_ref.args;
+            let trait_path =
+                def_id_to_vir_path(tcx, verus_items, trait_did, None::<&mut HashMap<_, _>>);
+            let self_arg = GenericArg::from(*ty);
+            let mut ty_args_with_self = vec![self_arg];
+            ty_args_with_self.extend(args.into_iter());
+            let args_with_self = tcx.mk_args(&ty_args_with_self);
+            let typ_args = mk_typ_args(&args)?;
+            let typ_args = typ_args.into_iter().map(|(t, _)| t).collect();
+            let impl_paths = get_impl_paths(
+                tcx,
+                verus_items,
+                param_env_src,
+                trait_did,
+                args_with_self,
+                None,
+                span,
+            )?;
+            let dyn_typ =
+                Arc::new(TypX::Dyn(trait_path, Arc::new(typ_args), impl_paths, Arc::new(bindings)));
             // in the order of `AutoTrait`, so that the order in the source does not matter
             auto_traits.sort();
             auto_traits.dedup();
@@ -1385,7 +1406,36 @@ pub(crate) fn mid_ty_to_vir_ghost<'tcx>(
             (typ, false)
         }
         TyKind::Foreign(..) => unsupported_err!(span, "foreign types"),
-        TyKind::FnPtr(..) => unsupported_err!(span, "function pointer types"),
+        TyKind::FnPtr(sig_tys, hdr) => {
+            // A function pointer `fn(A..) -> R` is modelled as `&dyn Fn(A..) -> R`: a sized,
+            // Copy handle to a callable whose only operation is the call. Values of this type
+            // arise from the fn-item and closure coercions (ReifyFnPointer, ClosureFnPointer),
+            // which are lowered to `ToDyn` of the function or closure type, so `call_requires`
+            // and `call_ensures` of the pointer are those of the pointed-to function (see
+            // vir::traits::dyn_fn_closure_axioms).
+            if hdr.safety().is_unsafe() {
+                unsupported_err!(span, "unsafe function pointer types");
+            }
+            if !matches!(hdr.abi(), rustc_abi::ExternAbi::Rust) {
+                unsupported_err!(span, "function pointer types with a non-Rust ABI");
+            }
+            let sig = sig_tys.skip_binder();
+            let mut arg_typs: Vec<Typ> = Vec::new();
+            for t in sig.inputs().iter() {
+                arg_typs.push(t_rec(t)?.0);
+            }
+            let (ret_typ, _) = t_rec(&sig.output())?;
+            let args_tuple = vir::ast_util::mk_tuple_typ(&Arc::new(arg_typs));
+            let fn_trait = vir::ast::ClosureKind::Fn.trait_path();
+            let bindings = vec![(Arc::new("Output".to_string()), ret_typ)];
+            let dyn_typ = Arc::new(TypX::Dyn(
+                fn_trait,
+                Arc::new(vec![args_tuple]),
+                Arc::new(vec![]),
+                Arc::new(bindings),
+            ));
+            (Arc::new(TypX::Decorate(TypDecoration::Ref, None, dyn_typ)), false)
+        }
         TyKind::Coroutine(..) => unsupported_err!(span, "coroutine types"),
         TyKind::CoroutineWitness(..) => unsupported_err!(span, "coroutine witness types"),
         TyKind::Bound(..) => {

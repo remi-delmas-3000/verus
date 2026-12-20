@@ -19,6 +19,13 @@ use vir::messages::{AstId, ToAny, WarningAllow};
 
 #[derive(Clone)]
 pub struct ErasureInfo {
+    pub(crate) closure_moves: HashMap<AstId, Vec<vir::resolution_inference::CapturedPlace>>,
+    pub(crate) elided_mut_borrows: HashMap<AstId, vir::resolution_inference::ElidedMutBorrows>,
+    pub(crate) pointer_coercions: HashMap<AstId, vir::resolution_inference::PointerCoercion>,
+    /// Calls through a function pointer that were lowered as a direct call of the
+    /// known target for borrow checking (checker A). The loan pass reconciles
+    /// these against the calls it accepts (requirement 15).
+    pub(crate) direct_calls: std::collections::HashSet<AstId>,
     /// Connect every PlaceX::Local, ExprX::Var, and ExprX::VarAt node to its
     /// HirId (an ExprKind::Path node that resolves to Local).
     ///
@@ -363,6 +370,10 @@ impl<'tcx> BodyCtxt<'tcx> {
 impl ErasureInfo {
     pub fn new() -> Self {
         ErasureInfo {
+            closure_moves: HashMap::new(),
+            elided_mut_borrows: HashMap::new(),
+            pointer_coercions: HashMap::new(),
+            direct_calls: std::collections::HashSet::new(),
             local_hir_vir_ids: vec![],
             binder_hir_vir_ids: vec![],
             ctor_hir_vir_ids: vec![],

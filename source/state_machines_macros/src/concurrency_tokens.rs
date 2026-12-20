@@ -683,6 +683,7 @@ pub fn exchange_stream(
     // We need to do this if there is any borrow in an out param
     // (which only happens for guards in 'readonly' transitions).
     let use_explicit_lifetime = ctxt.get_explicit_lifetime();
+    let mut guard_lenders = Vec::new();
 
     for field in &sm.fields {
         // the 'init' case is different enough from the other two that we
@@ -867,6 +868,9 @@ pub fn exchange_stream(
                     let is_read = ctxt.fields_read.contains(&field.name.to_string());
 
                     if is_written || is_read {
+                        if use_explicit_lifetime && !is_written {
+                            guard_lenders.push(transition_arg_name(field));
+                        }
                         assert!(!nondeterministic_read);
 
                         // If is_written=true, then it doesn't really matter what is_read is;
@@ -931,6 +935,9 @@ pub fn exchange_stream(
                     assert!(!ctxt.fields_read.contains(&field.name.to_string()));
 
                     for p in &ctxt.params[&field.name.to_string()] {
+                        if use_explicit_lifetime && p.inout_type == InoutType::BorrowIn {
+                            guard_lenders.push(p.name.clone());
+                        }
                         add_token_param_in_out(
                             &ctxt,
                             &mut in_params,
@@ -1060,6 +1067,12 @@ pub fn exchange_stream(
 
     let extra_deps = get_extra_deps(bundle, &tr, safety_condition_lemmas);
 
+    // The generated external guard can lend storage for the borrow of its
+    // input token. A conjunction of several lenders needs a richer contract.
+    let guard_dependency = match (use_explicit_lifetime, guard_lenders.as_slice(), out_params.len()) {
+        (true, [lender], 1) => quote! { #[verifier::trusted_loan_dependency(#lender)] },
+        _ => TokenStream::new(),
+    };
     let gen = if use_explicit_lifetime {
         quote! { <'a> }
     } else {
@@ -1070,6 +1083,7 @@ pub fn exchange_stream(
         #vstd::prelude::verus_impl!{
             #[cfg(verus_keep_ghost_body)]
             #[verifier::external_body] /* vattr */
+            #guard_dependency
             pub proof fn #exch_name#gen(#(#in_params),*) #out_params_ret
                 #req_stream
                 #ens_stream

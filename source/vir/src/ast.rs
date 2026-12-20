@@ -353,8 +353,11 @@ pub enum TypX {
     FnDef(Fun, Typs, Option<Fun>),
     /// Datatype (concrete or abstract) applied to type arguments
     Datatype(Dt, Typs, ImplPaths),
-    /// dyn T<...args...> for some trait T (given by the Path) applied to trait type arguments
-    Dyn(Path, Typs, ImplPaths),
+    /// dyn T<...args..., A1 = t1, ...> for some trait T (given by the Path) applied to trait
+    /// type arguments, with T's associated types bound (`AssocTypBindings`, sorted by name).
+    /// The bindings are part of the type's identity: `dyn T<A = u8>` and `dyn T<A = u16>` are
+    /// distinct types with distinct type ids, so their projection axioms never meet.
+    Dyn(Path, Typs, ImplPaths, AssocTypBindings),
     /// When an opaque type is defined (e.g., by a function return), Rustc creates
     /// an unique opaque type constructor for it.
     /// This opaque type is just an instantiation of the opaque type constructor with args
@@ -1066,9 +1069,13 @@ pub enum ImplPath {
 /// type argument (see recursive_types.rs)
 // REVIEW: should trait_typ_args also have ImplPaths?
 pub type ImplPaths = Arc<Vec<ImplPath>>;
+/// Associated-type bindings of a `dyn` type, `(associated type name, bound type)`, sorted by name.
+pub type AssocTypBindings = Arc<Vec<(Ident, Typ)>>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToDebugSNode)]
 pub struct CallTargetAttrs {
+    /// rustc unsizing adjustment lowering to the vstd array helper in loan-check mode.
+    pub array_to_slice_coercion: bool,
     pub autospec: AutospecUsage,
     /// If true, represents an associated const var
     pub const_var: bool,
@@ -1440,7 +1447,7 @@ pub enum ModeWrapperMode {
 ///
 /// A `Place` tree is always a sequence of modifiers that terminates in either a Local
 /// or a Temporary. Note that there are no modifier nodes for dereferencing a box or dereferencing
-/// a shared reference. These are implicit.
+/// a shared reference in ordinary verification. Loan checking retains these projections as DerefValue.
 ///
 /// The type of a place node should be correct, including decoration, and should NOT account
 /// for the implicit dereferences that might be applied on top.
@@ -1465,6 +1472,13 @@ pub enum ModeWrapperMode {
 /// ```
 pub type Place = Arc<SpannedTyped<PlaceX>>;
 pub type Places = Arc<Vec<Place>>;
+
+#[derive(Copy, Clone, Debug, Serialize, Deserialize, ToDebugSNode)]
+pub enum ValueDeref {
+    Shared,
+    Box,
+}
+
 #[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone)]
 pub enum PlaceX {
     /// Place of the given field. May have a precondition if VariantCheck is set to Union
@@ -1474,6 +1488,10 @@ pub enum PlaceX {
     /// Encoding-wise, this is conceptually like Field, if you think of mutable references
     /// as a struct with MutRefCurrent as a field.
     DerefMut(Place),
+    /// A dereference which is transparent in the value encoding. The type on
+    /// the outer place is the original decorated VIR type. The separate target
+    /// type records exactly one dereference, including inside nested pointers.
+    DerefValue(ValueDeref, Typ, Place),
     /// Unwrap a Ghost or a Tracked
     ModeUnwrap(Place, ModeWrapperMode),
     /// Index into an array or slice (`place[expr]`).
@@ -1619,9 +1637,257 @@ pub struct AutoExtEqual {
     pub invariant: bool,
 }
 
+/// Region identity in the polymorphic Rust signature. Unrepresented regions
+/// convey no known lifetime relationship.
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
+pub enum LoanLifetime {
+    Static,
+    Early(u32),
+    Bound(u32, u32),
+    Unrepresented,
+}
+
+/// Ghost dependency carried by selected standard-library container operations.
+/// These accompany trusted external specifications. The return value may carry
+/// its dependency inside an Option until the client extracts the payload.
+#[derive(Copy, Clone, Debug, Serialize, Deserialize, ToDebugSNode, Eq, PartialEq)]
+pub enum LoanContainerTransfer {
+    VecSlice,
+    SliceElement,
+    OptionPayload,
+    /// The tracked map owns the referenced slot. A fresh exclusive receiver
+    /// can change that slot. These are explicit contracts on vstd axioms.
+    TrackedMapBorrow,
+    TrackedMapInsert,
+    TrackedMapRemove,
+    /// Borrow the initialized payload in the same MaybeUninit storage.
+    InitializedPayload,
+}
+
+impl LoanContainerTransfer {
+    pub fn is_tracked_map(self) -> bool {
+        matches!(self, Self::TrackedMapBorrow | Self::TrackedMapInsert | Self::TrackedMapRemove)
+    }
+}
+
+/// Positions of lifetime-bearing components alongside the ordinary VIR type.
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone)]
+pub enum LoanType {
+    Reference(LoanLifetime, bool, Arc<LoanType>),
+    RawPointer(Arc<LoanType>),
+    Tuple(Vec<LoanType>),
+    Elements(Arc<LoanType>),
+    Adt(String, Vec<LoanType>),
+    Lifetime(LoanLifetime),
+    Parameter(u32),
+    Leaf,
+    Unrepresented,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone)]
+pub struct LoanDependency {
+    pub parameter: usize,
+    pub fields: Vec<Ident>,
+    pub trusted: bool,
+    /// The dependency was derived through a call through a function pointer whose
+    /// coercion dropped an implied bound (rust#25860); the span is the coercion.
+    /// A caller must forward it or discharge it against a tracked lender.
+    #[serde(default)]
+    pub through_pointer: Option<Span>,
+}
+
+/// Monitor relation established for an executable function at every normal
+/// return. Written to crate metadata after a successful verification.
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone)]
+pub struct ScalarLoanEffect {
+    pub parameter: usize,
+    /// Pointee width in bytes, or the element width for a shared slice.
+    pub width: usize,
+    pub access: ScalarLoanAccess,
+}
+
+/// A field guard reads the already-evaluated shared argument. A parameter
+/// guard is an ordinary Boolean value input. Each leaf gives a byte offset.
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
+pub enum LoanFieldOffset {
+    Fixed(usize),
+    If { parameter: usize, field: Option<FieldOpr>, yes: Arc<LoanFieldOffset>, no: Arc<LoanFieldOffset> },
+}
+
+/// Storage holding a reference and the referent have independent byte extents.
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
+pub struct StoredLoanField {
+    pub datatype: Dt,
+    pub field: Ident,
+    pub offset: usize,
+    pub slot_width: usize,
+    pub referent_width: usize,
+}
+
+/// Identity of one non-thread-local immutable static in the linked crate graph.
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LoanStatic {
+    pub crate_id: u64,
+    pub item: u64,
+    pub width: usize,
+}
+
+/// A checked fixed-width access through one protected argument.
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
+pub struct LoanFieldAccess {
+    pub path: Vec<(Dt, Ident)>,
+    pub offset: usize,
+    pub width: usize,
+    pub write: bool,
+}
+
+/// An access through a stored reference first loads the pointer-sized field
+/// from the holder. The second access uses the independent referent tag.
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
+pub enum LoanRecordStep {
+    Field(LoanFieldAccess),
+    Through { slot: StoredLoanField, write: bool },
+}
+
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
+pub struct LoanParameterAccess {
+    /// Conjunction of caller-visible Boolean parameter values on this path.
+    pub when: Vec<(usize, bool)>,
+    pub input: usize,
+    pub write: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
+pub enum LoanNestedAction {
+    Access(bool),
+    Call { callee: Fun, reborrows: usize, writes: bool },
+}
+
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
+pub enum LoanSliceIndex {
+    Constant(usize),
+    Parameter(usize),
+}
+
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
+pub struct LoanSliceAccess {
+    pub index: LoanSliceIndex,
+    pub write: bool,
+}
+
+/// A path through a checked mutable field return. The final transfer into
+/// the return place is common to all leaves. Counts cover the earlier retags.
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
+pub enum MutableReturnPath {
+    Field { offset: usize, borrows: usize },
+    If { parameter: usize, yes: Arc<MutableReturnPath>, no: Arc<MutableReturnPath> },
+}
+
+/// Select one protected parameter and transfer it through the mutable reborrows
+/// in its return expression, including the transfer into the return place.
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
+pub enum LoanParameterReturn {
+    Parameter { input: usize, reborrows: usize },
+    If { parameter: usize, yes: Arc<Self>, no: Arc<Self> },
+}
+
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
+pub enum ScalarLoanAccess {
+    Shared,
+    /// A protected shared scalar parameter copied into the return place.
+    SharedReturnCopy,
+    /// A scalar mutable argument reborrowed into the return place.
+    MutableReturnArgument,
+    /// A shared field reborrow followed by materializing the returned reference.
+    SharedReturnField { offset: usize, field_width: usize, layouts: Arc<Vec<Dt>> },
+    SharedReturnChoice { offset: Arc<LoanFieldOffset>, field_width: usize, layouts: Arc<Vec<Dt>> },
+    SharedReturnStored(Arc<StoredLoanField>),
+    SharedSlice,
+    /// (Rust parameter index, scalar width), then indices into this list
+    /// describing the reads performed by the separately verified body.
+    SharedParameters { inputs: Arc<Vec<(usize,usize)>>, reads: Arc<Vec<usize>> },
+    ParameterReturn { inputs: Arc<Vec<(usize, usize)>>, mutable: Arc<Vec<bool>>, path: Arc<LoanParameterReturn> },
+    MutableCalls { actions: Arc<Vec<LoanNestedAction>> },
+    MutableRead,
+    MutableWrite,
+    MutableMayWrite,
+    /// A mutable field reborrow through a frozen, padding-free record.
+    MutableReturnField { offset: usize, field_width: usize, layouts: Arc<Vec<Dt>> },
+    SharedReturnStatic(Arc<LoanStatic>),
+    MutableRecord { actions: Arc<Vec<LoanFieldAccess>>, layouts: Arc<Vec<Dt>> },
+    MutableSlice { actions: Arc<Vec<LoanSliceAccess>> },
+    /// Ordered accesses to two or more protected scalar parameters. The
+    /// mutable mask and each access are indexed into the input list.
+    MixedParameters {
+        inputs: Arc<Vec<(usize,usize)>>,
+        mutable: Arc<Vec<bool>>,
+        actions: Arc<Vec<LoanParameterAccess>>,
+    },
+    MutableReturnChoice { path: Arc<MutableReturnPath>, field_width: usize, layouts: Arc<Vec<Dt>> },
+    /// Width is quantified at definition and instantiated from T at a call.
+    /// The fixed-width field of ScalarLoanEffect is unused for this scheme.
+    GenericArgumentReturn { type_parameter: usize, mutable: bool },
+    StoredRecord { datatype: Dt, actions: Arc<Vec<LoanRecordStep>> },
+}
+
+impl ScalarLoanAccess {
+    /// Includes every intermediate record used to compute a returned offset.
+    pub fn return_layouts(&self) -> &[Dt] {
+        match self {
+            Self::SharedReturnField { layouts, .. } | Self::SharedReturnChoice { layouts, .. } | Self::MutableReturnField { layouts, .. } | Self::MutableReturnChoice { layouts, .. } | Self::MutableRecord { layouts, .. } => layouts,
+            Self::SharedReturnStored(slot) => std::slice::from_ref(&slot.datatype),
+            Self::StoredRecord { datatype, .. } => std::slice::from_ref(datatype),
+            _ => &[],
+        }
+    }
+
+    pub fn is_shared(&self) -> bool {
+        matches!(self, Self::GenericArgumentReturn { mutable: false, .. } | Self::Shared | Self::SharedSlice | Self::SharedParameters { .. } | Self::SharedReturnCopy | Self::SharedReturnField { .. } | Self::SharedReturnChoice { .. } | Self::SharedReturnStored(_) | Self::SharedReturnStatic(_))
+    }
+
+    pub fn returns_reference(&self) -> bool {
+        matches!(self, Self::ParameterReturn { .. } | Self::GenericArgumentReturn { .. } | Self::SharedReturnCopy | Self::SharedReturnField { .. } | Self::SharedReturnChoice { .. } | Self::SharedReturnStored(_) | Self::MutableReturnField { .. } | Self::MutableReturnChoice { .. } | Self::MutableReturnArgument | Self::SharedReturnStatic(_))
+    }
+}
+
+/// Basis for using the identity relation on the physical monitor.
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Copy, Clone, PartialEq, Eq)]
+pub enum LoanMonitorPreservation {
+    Unspecified,
+    Checked,
+    TrustedExternal,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone)]
+pub struct LoanSignature {
+    /// A tracked loan that the result must retain, independently of its physical origin.
+    pub retained: Option<LoanDependency>,
+    pub container_transfer: Option<LoanContainerTransfer>,
+    pub scalar_loan_effect: Option<ScalarLoanEffect>,
+    pub monitor_preservation: LoanMonitorPreservation,
+    pub inputs: Vec<LoanType>,
+    pub output: LoanType,
+    pub bound_regions: Vec<u32>,
+    /// Each declared predicate has its own binder, separate from the function binder.
+    pub declared_outlives: Vec<(Vec<u32>, LoanType, LoanLifetime)>,
+    /// None for an external proxy for which no local well-formedness query was made.
+    pub implied_outlives: Option<Vec<(LoanType, LoanLifetime)>>,
+    /// Rule FP, checker B: the result derives, through a call whose coercion
+    /// dropped an implied bound (rust#25860), from a borrow of a local of this
+    /// function. The local is freed when the function returns, so every use of
+    /// the result in a caller is an error. The spans are the borrow and the
+    /// coercion.
+    #[serde(default)]
+    pub freed_lender: Option<Span>,
+    #[serde(default)]
+    pub freed_through: Option<Span>,
+}
+
 pub type FunctionAttrs = Arc<FunctionAttrsX>;
 #[derive(Debug, Serialize, Deserialize, ToDebugSNode, Default, Clone)]
 pub struct FunctionAttrsX {
+    pub loan_static_id: Option<(u64, u64)>,
+    pub loan_signature: Option<Arc<LoanSignature>>,
     /// Inline spec function for SMT
     pub inline: bool,
     /// Create a global axiom saying forall params, require ==> ensure
@@ -1953,10 +2219,21 @@ pub struct FunWithVis {
     pub fun: Fun,
 }
 
+/// Byte layout supplied by rustc for an eligible concrete struct. Field
+/// entries stay in declaration order even when rustc reorders their bytes.
+#[derive(Clone, Debug, Serialize, Deserialize, ToDebugSNode, PartialEq, Eq)]
+pub struct LoanLayout {
+    pub size: u64,
+    /// rustc confirms that transferring this value cannot move an owned resource.
+    pub is_copy: bool,
+    pub fields: Vec<(Ident, u64, u64)>,
+}
+
 /// struct or enum
 #[derive(Clone, Debug, Serialize, Deserialize, ToDebugSNode)]
 pub struct DatatypeX {
     pub name: Dt,
+    pub loan_layout: Option<Arc<LoanLayout>>,
     /// Similar to FunctionX proxy field.
     /// If this datatype is declared via a proxy (a type labeled external_type_specification)
     /// then this points to the proxy.

@@ -875,7 +875,7 @@ pub fn func_axioms_to_air(
             }
 
             if let FunctionKind::TraitMethodImpl { trait_path, .. } = &function.x.kind {
-                if ctx.reached_dyn_traits.contains(trait_path) {
+                if ctx.reached_dyn_traits.contains_key(trait_path) {
                     crate::traits::dyn_spec_fn_axiom(
                         ctx,
                         &mut decl_commands,
@@ -888,7 +888,7 @@ pub fn func_axioms_to_air(
                 return Ok((Arc::new(decl_commands), check_commands));
             }
             if let FunctionKind::TraitMethodDecl { trait_path, .. } = &function.x.kind {
-                if ctx.reached_dyn_traits.contains(trait_path) {
+                if ctx.reached_dyn_traits.contains_key(trait_path) {
                     crate::traits::dyn_auto_trait_spec_fn_axioms(
                         ctx,
                         &mut decl_commands,

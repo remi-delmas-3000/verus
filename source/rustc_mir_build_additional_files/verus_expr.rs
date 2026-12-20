@@ -111,6 +111,10 @@ pub(crate) fn mirror_expr_post<'tcx>(
             if let CallErasure::ShrRefStructWrap = call_erasure {
                 return crate::verus::shr_ref_struct_wrap(cx, &erasure_ctxt, expr, kind);
             }
+            if let CallErasure::DirectTarget(source) = call_erasure {
+                let kind = crate::verus::direct_target_call(cx, expr, source, kind);
+                return crate::verus_time_travel_prevention::expr_post(cx, expr, ty, kind);
+            }
             if call_erasure.should_erase() { erase_node_unadjusted(cx, expr, kind) } else { kind }
         }
         ExprKind::Field(..) | ExprKind::AddrOf(..) => {

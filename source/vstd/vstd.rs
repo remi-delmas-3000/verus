@@ -67,6 +67,8 @@ pub mod laws_cmp;
 #[cfg(verus_keep_ghost)]
 pub mod laws_eq;
 pub mod layout;
+#[cfg(verus_keep_ghost)]
+pub mod loans;
 pub mod logatom;
 pub mod map;
 pub mod map_lib;

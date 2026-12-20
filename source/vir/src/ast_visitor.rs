@@ -961,6 +961,11 @@ pub(crate) trait AstVisitor<R: Returner, Err, Scope: Scoper> {
                 R::ret(|| place_new(PlaceX::Field(field_opr.clone(), R::get(p))))
             }
             PlaceX::Local(_ident) => R::ret(|| place_new(place.x.clone())),
+            PlaceX::DerefValue(kind, target, p) => {
+                let target = self.visit_typ(target)?;
+                let p = self.visit_place(p)?;
+                R::ret(|| place_new(PlaceX::DerefValue(*kind, R::get(target), R::get(p))))
+            }
             PlaceX::DerefMut(p) => {
                 let p = self.visit_place(p)?;
                 R::ret(|| place_new(PlaceX::DerefMut(R::get(p))))
@@ -1038,10 +1043,26 @@ pub(crate) trait AstVisitor<R: Returner, Err, Scope: Scoper> {
                     Arc::new(TypX::Datatype(path.clone(), R::get_vec_a(ts), R::get(impl_paths)))
                 })
             }
-            TypX::Dyn(path, ts, impl_paths) => {
+            TypX::Dyn(path, ts, impl_paths, bindings) => {
                 let ts = self.visit_typs(ts)?;
                 let impl_paths = self.visit_impl_paths(impl_paths)?;
-                R::ret(|| Arc::new(TypX::Dyn(path.clone(), R::get_vec_a(ts), R::get(impl_paths))))
+                let binding_typs: Typs =
+                    Arc::new(bindings.iter().map(|(_, t)| t.clone()).collect());
+                let binding_typs = self.visit_typs(&binding_typs)?;
+                R::ret(|| {
+                    let binding_typs = R::get_vec(binding_typs);
+                    let bindings: Vec<(crate::ast::Ident, Typ)> = bindings
+                        .iter()
+                        .zip(binding_typs.into_iter())
+                        .map(|((name, _), t)| (name.clone(), t))
+                        .collect();
+                    Arc::new(TypX::Dyn(
+                        path.clone(),
+                        R::get_vec_a(ts),
+                        R::get(impl_paths),
+                        Arc::new(bindings),
+                    ))
+                })
             }
             TypX::Primitive(p, ts) => {
                 let ts = self.visit_typs(ts)?;
@@ -1337,6 +1358,7 @@ pub(crate) trait AstVisitor<R: Returner, Err, Scope: Scoper> {
     fn visit_datatype(&mut self, datatype: &Datatype) -> Result<R::Ret<Datatype>, Err> {
         let DatatypeX {
             name,
+            loan_layout,
             proxy,
             owning_module,
             visibility,
@@ -1356,6 +1378,7 @@ pub(crate) trait AstVisitor<R: Returner, Err, Scope: Scoper> {
         R::ret(|| {
             datatype.new_x(DatatypeX {
                 name: name.clone(),
+                loan_layout: loan_layout.clone(),
                 proxy: proxy.clone(),
                 owning_module: owning_module.clone(),
                 visibility: visibility.clone(),

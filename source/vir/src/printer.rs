@@ -490,6 +490,15 @@ pub fn write_krate(mut write: impl std::io::Write, vir_crate: &Krate, opts: &ToD
         .expect("cannot write to vir write");
 }
 
+/// Structured, fully typed function tree for the versioned SST export.
+pub fn function_sst_node(function: &crate::sst::FunctionSst) -> Node {
+    function.to_node(&ToDebugSNodeOpts::default())
+}
+
+pub fn datatype_sst_node(datatype: &crate::ast::Datatype) -> Node {
+    datatype.to_node(&ToDebugSNodeOpts::default())
+}
+
 pub fn write_krate_sst(
     mut write: impl std::io::Write,
     sst_crate: &crate::sst::KrateSst,

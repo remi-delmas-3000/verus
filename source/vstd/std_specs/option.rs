@@ -174,6 +174,7 @@ pub open spec fn spec_unwrap<T>(option: Option<T>) -> T
 }
 
 #[verifier::when_used_as_spec(spec_unwrap)]
+#[verifier::trusted_loan_container_transfer(option_payload)]
 pub assume_specification<T>[ Option::<T>::unwrap ](option: Option<T>) -> (t: T)
     requires
         option is Some,

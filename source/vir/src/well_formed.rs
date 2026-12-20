@@ -193,7 +193,7 @@ fn check_one_typ(
             let _ = check_path_and_get_datatype(ctxt, path, span, emit)?;
             Ok(())
         }
-        TypX::Dyn(path, _, _) => {
+        TypX::Dyn(path, _, _, _) => {
             if ctxt.lookup.merged_traits.trait_map.contains_key(path) {
                 emit.dyn_compatability_checks.entry(path.clone()).or_insert(span.clone());
                 Ok(())

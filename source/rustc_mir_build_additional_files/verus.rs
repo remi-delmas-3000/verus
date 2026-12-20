@@ -63,6 +63,11 @@ pub enum CallErasure {
     /// Lower to a call whose signature relates the input to the selected field,
     /// including its lifetimes.
     ShrRefStructWrap,
+    /// A call through a function pointer that rust_verify traced back to the coercion of a
+    /// function item at the given expression (rule FP, checker A). Lower it as a direct call
+    /// of that item, so that borrowck checks the item's implied bounds at this call
+    /// (rust#25860 drops them at the coercion).
+    DirectTarget(HirId),
 }
 
 /// Information for a body (function or closure).
@@ -482,6 +487,7 @@ impl CallErasure {
             CallErasure::ShrRefStructWrap => {
                 panic!("ShrRefStructWrap should be handled by mirror_expr_post")
             }
+            CallErasure::DirectTarget(_) => false,
         }
     }
 }
@@ -1673,6 +1679,25 @@ pub(crate) fn shr_ref_struct_wrap<'tcx>(
         erased_fn_ty,
     );
     call
+}
+
+pub(crate) fn direct_target_call<'tcx>(
+    cx: &mut ThirBuildCx<'tcx>,
+    expr: &'tcx hir::Expr<'tcx>,
+    source: HirId,
+    kind: ExprKind<'tcx>,
+) -> ExprKind<'tcx> {
+    let ExprKind::Call { args, from_hir_call, fn_span, .. } = kind else { return kind };
+    let fn_def_ty = cx.typeck_results.node_type(source);
+    assert!(matches!(fn_def_ty.kind(), TyKind::FnDef(..)), "coercion source must be a fn item");
+    let fun = expr_id_from_kind(
+        cx,
+        ExprKind::ZstLiteral { user_ty: None },
+        expr.hir_id,
+        expr.span,
+        fn_def_ty,
+    );
+    ExprKind::Call { ty: fn_def_ty, fun, args, from_hir_call, fn_span }
 }
 
 /*////// Full erasure (see FullErasureCtxt) */

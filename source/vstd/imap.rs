@@ -119,6 +119,7 @@ impl<K, V> IMap<K, V> {
     ///
     /// If the key is already present from the map, then its existing value is overwritten
     /// by the new value.
+    #[verifier::trusted_loan_container_transfer(tracked_map_insert)]
     pub axiom fn tracked_insert(tracked &mut self, key: K, tracked value: V)
         ensures
             *final(self) == IMap::insert(*old(self), key, value),
@@ -127,6 +128,7 @@ impl<K, V> IMap<K, V> {
     /// Removes the given key and its associated _tracked_ value from the map.
     ///
     /// The key must exist in the map
+    #[verifier::trusted_loan_container_transfer(tracked_map_remove)]
     pub axiom fn tracked_remove(tracked &mut self, key: K) -> (tracked v: V)
         requires
             old(self).dom().contains(key),
@@ -136,6 +138,7 @@ impl<K, V> IMap<K, V> {
     ;
 
     /// Index into a tracked map, getting a tracked borrow of the value
+    #[verifier::trusted_loan_container_transfer(tracked_map_borrow)]
     pub axiom fn tracked_borrow(tracked &self, key: K) -> (tracked v: &V)
         requires
             self.dom().contains(key),

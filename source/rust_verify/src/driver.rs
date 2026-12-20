@@ -34,10 +34,14 @@ fn run_compiler<'a, 'b>(
 }
 
 pub fn is_verifying_entire_crate(verifier: &Verifier) -> bool {
-    verifier.args.verify_function.is_none()
-        && verifier.args.verify_module.is_empty()
-        && verifier.args.verify_only_module.is_empty()
-        && !verifier.args.verify_root
+    verifies_entire_crate(&verifier.args)
+}
+
+pub(crate) fn verifies_entire_crate(args: &crate::config::Args) -> bool {
+    args.verify_function.is_none()
+        && args.verify_module.is_empty()
+        && args.verify_only_module.is_empty()
+        && !args.verify_root
 }
 
 // Call Rust's mir_borrowck to check lifetimes of #[spec] and #[proof] code and variables

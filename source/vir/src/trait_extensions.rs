@@ -81,9 +81,12 @@ impl AstVisitor<Rewrite, VirErr, NoScoper> for EliminateExtensions {
     fn visit_typ(&mut self, typ: &Typ) -> Result<Typ, VirErr> {
         let typ = self.visit_typ_rec(typ)?;
         let typ = match &*typ {
-            TypX::Dyn(path, typs, impl_paths) => {
-                Arc::new(TypX::Dyn(self.trait_path(path), typs.clone(), impl_paths.clone()))
-            }
+            TypX::Dyn(path, typs, impl_paths, bindings) => Arc::new(TypX::Dyn(
+                self.trait_path(path),
+                typs.clone(),
+                impl_paths.clone(),
+                bindings.clone(),
+            )),
             TypX::Projection { trait_typ_args, trait_path, name } => Arc::new(TypX::Projection {
                 trait_typ_args: trait_typ_args.clone(),
                 trait_path: self.trait_path(trait_path),

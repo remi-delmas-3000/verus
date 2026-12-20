@@ -11,7 +11,9 @@ use crate::def::Spanned;
 use crate::messages::{Span, error};
 use crate::sst_to_air::typ_to_ids;
 use air::ast::{Command, CommandX, Commands, DeclX};
-use air::ast_util::{ident_apply, ident_var, mk_bind_expr, mk_implies, mk_unnamed_axiom, str_typ};
+use air::ast_util::{
+    ident_apply, ident_var, mk_bind_expr, mk_implies, mk_unnamed_axiom, str_ident, str_typ,
+};
 use air::scope_map::ScopeMap;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -768,6 +770,7 @@ pub fn inherit_default_bodies(
                 let Some(body) = &function.x.body else { continue };
                 let span = &body.span;
                 let call_target_attrs = crate::ast::CallTargetAttrs {
+                    array_to_slice_coercion: false,
                     autospec: crate::ast::AutospecUsage::Final,
                     const_var: false,
                     assume_external_allowed: false,
@@ -1315,7 +1318,12 @@ pub fn trait_decls_to_air(ctx: &Ctx, krate: &crate::sst::KrateSst) -> Commands {
         ));
         commands.push(Arc::new(CommandX::Global(decl_trait_bound)));
 
-        if ctx.reached_dyn_traits.contains(&tr.x.name) {
+        if let Some(binding_names) = ctx.reached_dyn_traits.get(&tr.x.name) {
+            // DYN%T takes the trait type arguments followed by the bound associated types
+            // (see sst_to_air::dyn_id).
+            for _ in binding_names.iter() {
+                iparams.extend(crate::def::types().iter().map(|s| str_typ(s)));
+            }
             let decl_trait_id = Arc::new(DeclX::fun_or_const(
                 ctx.name_ctxt.prefix_dyn_id(&tr.x.name),
                 Arc::new(iparams),
@@ -1328,51 +1336,180 @@ pub fn trait_decls_to_air(ctx: &Ctx, krate: &crate::sst::KrateSst) -> Commands {
             ));
             commands.push(Arc::new(CommandX::Global(decl_trait_id)));
             commands.push(Arc::new(CommandX::Global(decl_to_dyn)));
-
-            // Typing axiom for to_dyn:
-            //   forall Self, A1..Am, x. has_type(x, Self) ==>
-            //     has_type(to_dyn%T(Self, A1..Am, x), DYN%T(A1..Am))
-            use crate::ast_util::LowerUniqueVar;
-            use air::ast::{BindX, Quant};
-            use air::ast_util::{ident_binder, str_var};
-            let typ_params = tr.x.typ_param_names_with_self();
-            let typ_args: Vec<Typ> =
-                typ_params.iter().map(|x| Arc::new(TypX::TypParam(x.clone()))).collect();
-            let dyn_typ = Arc::new(TypX::Dyn(
-                tr.x.name.clone(),
-                Arc::new(typ_args[1..].to_vec()),
-                Arc::new(vec![]),
-            ));
-            let x_name = "x!";
-            let x = str_var(x_name);
-            let mut to_dyn_args: Vec<air::ast::Expr> =
-                typ_args.iter().flat_map(|t| typ_to_ids(ctx, t)).collect();
-            to_dyn_args.push(x.clone());
-            let to_dyn = ident_apply(&ctx.name_ctxt.to_dyn(&tr.x.name), &Arc::new(to_dyn_args));
-            let hypothesis = crate::sst_to_air::expr_has_typ(ctx, &x, &typ_args[0]);
-            let conclusion = crate::sst_to_air::expr_has_typ(ctx, &to_dyn, &dyn_typ);
-            let mut binders: Vec<air::ast::Binder<air::ast::Typ>> = Vec::new();
-            for typ_param in typ_params.iter() {
-                for (x, t) in crate::def::suffix_typ_param_ids_types(typ_param) {
-                    binders.push(ident_binder(&x.lower(), &str_typ(t)));
-                }
-            }
-            binders.push(ident_binder(&Arc::new(x_name.to_string()), &str_typ(crate::def::POLY)));
-            let qid = crate::def::new_internal_qid(
-                ctx,
-                format!("{}_has_type_to_dyn", path_as_friendly_rust_name(&tr.x.name)),
-            );
-            let bind = Arc::new(BindX::Quant(
-                Quant::Forall,
-                Arc::new(binders),
-                Arc::new(vec![Arc::new(vec![to_dyn.clone()])]),
-                qid,
-            ));
-            let forall = mk_bind_expr(&bind, &mk_implies(&hypothesis, &conclusion));
-            commands.push(Arc::new(CommandX::Global(mk_unnamed_axiom(forall))));
+            // The typing axiom for to_dyn%T mentions the projection functions, which are
+            // declared later; it is emitted by dyn_projection_axioms.
         }
     }
     Arc::new(commands)
+}
+
+/// Typing of the dyn coercion: a well-typed value of `Self` boxed into `dyn T<..>` is a
+/// well-typed value of the dyn type whose associated types are `Self`'s:
+///   forall Self t1..tm (x Poly). has_type(x, Self) ==>
+///     has_type(to_dyn%T(Self, t1..tm, x), DYN%T(t1..tm, proj%T%A1(Self, t1..tm), ...))
+/// The conclusion's bindings are the projections of `Self`, so for a concrete impl
+/// `impl T for S { type A1 = a; }` the assoc-type impl axiom rewrites them to `a`.
+fn to_dyn_typing_axiom(
+    ctx: &Ctx,
+    trait_path: &Path,
+    typ_params: &Vec<Ident>,
+    binding_names: &Vec<Ident>,
+) -> Option<air::ast::Decl> {
+    use crate::ast_util::LowerUniqueVar;
+    let self_param = crate::def::trait_self_type_param();
+    let mut all_typ_params: Vec<Ident> = vec![self_param.clone()];
+    all_typ_params.extend(typ_params.iter().cloned());
+    let self_typ: Typ = Arc::new(TypX::TypParam(self_param));
+    let typ_args: Vec<Typ> =
+        typ_params.iter().map(|x| Arc::new(TypX::TypParam(x.clone()))).collect();
+    let mut trait_typ_args: Vec<Typ> = vec![self_typ.clone()];
+    trait_typ_args.extend(typ_args.iter().cloned());
+    let mut bindings: Vec<(Ident, Typ)> = Vec::new();
+    for name in binding_names.iter() {
+        // The binding of the dyn type a Self value is boxed into is Self's associated type,
+        // i.e. the projection through the trait that declares it.
+        let Some((owner, owner_args)) = find_assoc_typ_owner(&ctx.trait_map, trait_path, name)
+        else {
+            // VIR has no projection for this associated type (the Fn traits' Output), so
+            // the dyn type a Self value belongs to cannot be stated: no typing axiom.
+            return None;
+        };
+        let proj = Arc::new(TypX::Projection {
+            trait_typ_args: owner_args.clone(),
+            trait_path: owner,
+            name: name.clone(),
+        });
+        bindings.push((name.clone(), proj));
+    }
+    let dyn_typ = Arc::new(TypX::Dyn(
+        trait_path.clone(),
+        Arc::new(typ_args.clone()),
+        Arc::new(vec![]),
+        Arc::new(bindings),
+    ));
+    let x_name =
+        crate::ast_util::str_unique_var("to_dyn_value", crate::ast::VarIdentDisambiguate::AirLocal);
+    let x_typ: Typ = Arc::new(TypX::Boxed(self_typ.clone()));
+    let x_par = crate::def::Spanned::new(
+        ctx.global.no_span.clone(),
+        crate::sst::ParX { name: x_name.clone(), typ: x_typ, mode: crate::ast::Mode::Exec },
+    );
+    let x = ident_var(&x_name.lower());
+    let mut to_dyn_args: Vec<air::ast::Expr> = Vec::new();
+    for t in trait_typ_args.iter() {
+        to_dyn_args.extend(typ_to_ids(ctx, t));
+    }
+    to_dyn_args.push(x.clone());
+    let to_dyn = ident_apply(&ctx.name_ctxt.to_dyn(trait_path), &to_dyn_args);
+    let pre = crate::sst_to_air::expr_has_typ(ctx, &x, &self_typ);
+    let post = crate::sst_to_air::expr_has_typ(ctx, &to_dyn, &dyn_typ);
+    let qname =
+        format!("{}_{}", path_as_friendly_rust_name(trait_path), crate::def::QID_TO_DYN_TYPING);
+    let bind = crate::sst_to_air_func::func_bind_trig(
+        ctx,
+        qname,
+        &Arc::new(all_typ_params),
+        &Arc::new(vec![x_par]),
+        &vec![to_dyn],
+        None,
+    );
+    let forall = mk_bind_expr(&bind, &mk_implies(&pre, &post));
+    Some(mk_unnamed_axiom(forall))
+}
+
+/// For the Fn traits used as `dyn`, the closure specification functions see through the dyn
+/// coercion: for closure_req (and likewise closure_ens with a return value),
+///   forall Self Args bs (f Poly) (args Poly).
+///     closure_req(DYN%Fn(Args, bs), Args, to_dyn%Fn(Self, Args, f), args)
+///       == closure_req(Self, Args, f, args)
+/// `to_dyn%Fn(..)` is the only way a value of a `dyn Fn` type arises, so this defines
+/// `call_requires`/`call_ensures` on dyn values as those of the boxed closure or function.
+/// (closure_req/closure_ens take the callable's type without its decoration.)
+fn dyn_fn_closure_axioms(
+    ctx: &Ctx,
+    commands: &mut Vec<Command>,
+    tr: &Trait,
+    typ_params: &Vec<Ident>,
+    dyn_typ: &Typ,
+) {
+    use crate::ast_util::LowerUniqueVar;
+    let self_param = crate::def::trait_self_type_param();
+    let self_typ: Typ = Arc::new(TypX::TypParam(self_param.clone()));
+    let mut all_typ_params: Vec<Ident> = vec![self_param];
+    all_typ_params.extend(typ_params.iter().cloned());
+    // The trait's type arguments (Args for the Fn traits); the dyn type's bindings are part
+    // of dyn_typ already.
+    let trait_args: Vec<Typ> =
+        tr.x.typ_params.iter().map(|(x, _)| Arc::new(TypX::TypParam(x.clone()))).collect();
+    let mk_var =
+        |s: &str| crate::ast_util::str_unique_var(s, crate::ast::VarIdentDisambiguate::AirLocal);
+    let mk_par = |name: &crate::ast::VarIdent, typ: &Typ| {
+        crate::def::Spanned::new(
+            ctx.global.no_span.clone(),
+            crate::sst::ParX { name: name.clone(), typ: typ.clone(), mode: crate::ast::Mode::Exec },
+        )
+    };
+    let f_name = mk_var("dyn_fn_callable");
+    let args_name = mk_var("dyn_fn_args");
+    let ret_name = mk_var("dyn_fn_ret");
+    let poly_self: Typ = Arc::new(TypX::Boxed(self_typ.clone()));
+    let poly_args: Typ =
+        Arc::new(TypX::Boxed(trait_args.get(0).cloned().unwrap_or_else(|| Arc::new(TypX::Bool))));
+    let f = ident_var(&f_name.lower());
+    let args = ident_var(&args_name.lower());
+    let ret = ident_var(&ret_name.lower());
+    // to_dyn%Fn(Self, Args, f)
+    let mut to_dyn_args: Vec<air::ast::Expr> = typ_to_ids(ctx, &self_typ);
+    for t in trait_args.iter() {
+        to_dyn_args.extend(typ_to_ids(ctx, t));
+    }
+    to_dyn_args.push(f.clone());
+    let to_dyn = ident_apply(&ctx.name_ctxt.to_dyn(&tr.x.name), &to_dyn_args);
+    // closure_req/ens argument lists: callable type without decoration, Args type ids, values
+    let mut lhs_typ_args: Vec<air::ast::Expr> = typ_to_ids(ctx, dyn_typ);
+    let mut rhs_typ_args: Vec<air::ast::Expr> = typ_to_ids(ctx, &self_typ);
+    if crate::context::DECORATE {
+        lhs_typ_args.remove(0);
+        rhs_typ_args.remove(0);
+    }
+    for t in trait_args.iter() {
+        lhs_typ_args.extend(typ_to_ids(ctx, t));
+        rhs_typ_args.extend(typ_to_ids(ctx, t));
+    }
+    for (fun, with_ret) in
+        [(crate::def::CLOSURE_REQ, false), (crate::def::CLOSURE_ENS, true)].into_iter()
+    {
+        let mut lhs_args = lhs_typ_args.clone();
+        let mut rhs_args = rhs_typ_args.clone();
+        lhs_args.push(to_dyn.clone());
+        rhs_args.push(f.clone());
+        lhs_args.push(args.clone());
+        rhs_args.push(args.clone());
+        let mut pars = vec![mk_par(&f_name, &poly_self), mk_par(&args_name, &poly_args)];
+        if with_ret {
+            lhs_args.push(ret.clone());
+            rhs_args.push(ret.clone());
+            pars.push(mk_par(&ret_name, &Arc::new(TypX::Boxed(Arc::new(TypX::Bool)))));
+        }
+        let lhs = Arc::new(air::ast::ExprX::Apply(str_ident(fun), Arc::new(lhs_args)));
+        let rhs = Arc::new(air::ast::ExprX::Apply(str_ident(fun), Arc::new(rhs_args)));
+        let eq = Arc::new(air::ast::ExprX::Binary(air::ast::BinaryOp::Eq, lhs.clone(), rhs));
+        let qname = format!(
+            "{}_{}_{}",
+            fun,
+            path_as_friendly_rust_name(&tr.x.name),
+            crate::def::QID_DYN_FN_CLOSURE
+        );
+        let bind = crate::sst_to_air_func::func_bind_trig(
+            ctx,
+            qname,
+            &Arc::new(all_typ_params.clone()),
+            &Arc::new(pars),
+            &vec![lhs],
+            None,
+        );
+        commands.push(Arc::new(CommandX::Global(mk_unnamed_axiom(mk_bind_expr(&bind, &eq)))));
+    }
 }
 
 pub fn trait_bound_axioms(ctx: &Ctx, traits: &Vec<Trait>) -> Commands {
@@ -1415,6 +1552,165 @@ pub fn trait_bound_axioms(ctx: &Ctx, traits: &Vec<Trait>) -> Commands {
     Arc::new(commands)
 }
 
+/// For `dyn T<.., A = t>`, find the trait that declares associated type `A`: `T` itself or a
+/// supertrait (`dyn Fn(X) -> Y` binds `FnOnce::Output`). Returns that trait's path and its
+/// type arguments (including Self first) expressed over T's `Self` and type parameters, so the
+/// caller can substitute `Self := dyn T<..>` to build the projection's arguments.
+/// Returns None if no trait in VIR declares the associated type (the Fn traits' `Output` is not
+/// represented in VIR).
+pub(crate) fn find_assoc_typ_owner(
+    trait_map: &HashMap<Path, Trait>,
+    trait_path: &Path,
+    name: &Ident,
+) -> Option<(Path, Typs)> {
+    fn go(
+        trait_map: &HashMap<Path, Trait>,
+        trait_path: &Path,
+        typ_args: &Typs,
+        name: &Ident,
+        depth: usize,
+    ) -> Option<(Path, Typs)> {
+        let tr = trait_map.get(trait_path)?;
+        if depth > 32 {
+            return None;
+        }
+        if tr.x.assoc_typs.contains(name) {
+            return Some((trait_path.clone(), typ_args.clone()));
+        }
+        // Substitution from the trait's own parameter names to the given arguments.
+        let mut substs: HashMap<Ident, Typ> = HashMap::new();
+        substs.insert(crate::def::trait_self_type_param(), typ_args[0].clone());
+        for ((x, _), t) in tr.x.typ_params.iter().zip(typ_args.iter().skip(1)) {
+            substs.insert(x.clone(), t.clone());
+        }
+        for bound in tr.x.typ_bounds.iter() {
+            if let GenericBoundX::Trait(TraitId::Path(sup), sup_args) = &**bound {
+                let is_self_bound = matches!(&*sup_args[0], TypX::TypParam(x)
+                    if *x == crate::def::trait_self_type_param());
+                if !is_self_bound {
+                    continue;
+                }
+                let sup_args: Typs = Arc::new(
+                    sup_args.iter().map(|t| crate::sst_util::subst_typ(&substs, t)).collect(),
+                );
+                if let Some(found) = go(trait_map, sup, &sup_args, name, depth + 1) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    let tr = trait_map.get(trait_path)?;
+    let mut typ_args: Vec<Typ> =
+        vec![Arc::new(TypX::TypParam(crate::def::trait_self_type_param()))];
+    typ_args.extend(tr.x.typ_params.iter().map(|(x, _)| Arc::new(TypX::TypParam(x.clone()))));
+    go(trait_map, trait_path, &Arc::new(typ_args), name, 0)
+}
+
+fn is_fn_trait(path: &Path) -> bool {
+    use crate::ast::ClosureKind;
+    [ClosureKind::Fn, ClosureKind::FnMut, ClosureKind::FnOnce]
+        .iter()
+        .any(|k| k.trait_path() == *path)
+}
+
+/// For each trait T used as `dyn`: the typing axiom of `to_dyn%T` (see `to_dyn_typing_axiom`),
+/// and, when T has bound associated types A1..An, the projections of the dyn type are the
+/// bindings:
+///   forall t1..tm b1..bn. proj%T%Ai($dyn, DYN%T(t1..tm, b1..bn), t1..tm) == bi
+/// (one axiom per associated type and, with decorations, per projector component).
+/// Soundness: DYN%T is a fresh function of the bindings, so two dyn types with different
+/// bindings are different type ids and the axiom never equates two different bi's.
+pub fn dyn_projection_axioms(ctx: &Ctx, traits: &Vec<Trait>) -> Commands {
+    let mut commands: Vec<Command> = Vec::new();
+    for tr in traits {
+        let Some(binding_names) = ctx.reached_dyn_traits.get(&tr.x.name) else {
+            continue;
+        };
+        if let Some(axiom) = to_dyn_typing_axiom(
+            ctx,
+            &tr.x.name,
+            &tr.x.typ_params.iter().map(|(x, _)| x.clone()).collect(),
+            binding_names,
+        ) {
+            commands.push(Arc::new(CommandX::Global(axiom)));
+        }
+        if binding_names.len() == 0 {
+            continue;
+        }
+        // Quantified type parameters: the trait's type parameters and one per binding.
+        let mut typ_params: Vec<Ident> = tr.x.typ_params.iter().map(|(x, _)| x.clone()).collect();
+        let typ_args: Vec<Typ> =
+            typ_params.iter().map(|x| Arc::new(TypX::TypParam(x.clone()))).collect();
+        let mut bindings: Vec<(Ident, Typ)> = Vec::new();
+        for name in binding_names.iter() {
+            let param = Arc::new(format!("{}%{}", crate::def::DYN_BINDING_PARAM_PREFIX, name));
+            typ_params.push(param.clone());
+            bindings.push((name.clone(), Arc::new(TypX::TypParam(param))));
+        }
+        let dyn_typ = Arc::new(TypX::Dyn(
+            tr.x.name.clone(),
+            Arc::new(typ_args.clone()),
+            Arc::new(vec![]),
+            Arc::new(bindings.clone()),
+        ));
+        if is_fn_trait(&tr.x.name) {
+            dyn_fn_closure_axioms(ctx, &mut commands, tr, &typ_params, &dyn_typ);
+        }
+        for (name, bound_typ) in bindings.iter() {
+            // The trait declaring the associated type, and its type arguments with
+            // Self := the dyn type.
+            let Some((owner, owner_args)) = find_assoc_typ_owner(&ctx.trait_map, &tr.x.name, name)
+            else {
+                continue;
+            };
+            let mut substs: HashMap<Ident, Typ> = HashMap::new();
+            substs.insert(crate::def::trait_self_type_param(), dyn_typ.clone());
+            let owner_args: Vec<Typ> =
+                owner_args.iter().map(|t| crate::sst_util::subst_typ(&substs, t)).collect();
+            let mut push_command = |decoration: bool, index: usize| {
+                let projector = ctx.name_ctxt.projection(decoration, &owner, name);
+                let mut args: Vec<air::ast::Expr> = Vec::new();
+                for arg in owner_args.iter() {
+                    args.extend(typ_to_ids(ctx, arg));
+                }
+                let projection = ident_apply(&projector, &args);
+                let typ_id = typ_to_ids(ctx, bound_typ)[index].clone();
+                let eq = Arc::new(air::ast::ExprX::Binary(
+                    air::ast::BinaryOp::Eq,
+                    projection.clone(),
+                    typ_id,
+                ));
+                let qname = format!(
+                    "{}_{}_{}_{}",
+                    projector,
+                    path_as_friendly_rust_name(&tr.x.name),
+                    crate::def::QID_DYN_PROJECTION,
+                    decoration
+                );
+                let trigs = vec![projection];
+                let bind = crate::sst_to_air_func::func_bind_trig(
+                    ctx,
+                    qname,
+                    &Arc::new(typ_params.clone()),
+                    &Arc::new(vec![]),
+                    &trigs,
+                    None,
+                );
+                let forall = mk_bind_expr(&bind, &eq);
+                commands.push(Arc::new(CommandX::Global(air::ast_util::mk_unnamed_axiom(forall))));
+            };
+            if crate::context::DECORATE {
+                push_command(true, 0);
+                push_command(false, 1);
+            } else {
+                push_command(false, 0);
+            }
+        }
+    }
+    Arc::new(commands)
+}
+
 pub(crate) fn dyn_spec_fn_axiom(
     ctx: &Ctx,
     decl_commands: &mut Vec<Command>,
@@ -1437,9 +1733,23 @@ pub(crate) fn dyn_spec_fn_axiom(
     // Note: we don't need anything for exec/proof functions,
     // because dyn T just uses T's requires/ensures.
     use crate::ast_util::LowerUniqueVar;
-    let FunctionKind::TraitMethodImpl { method, trait_typ_args, .. } = &function.x.kind else {
+    let FunctionKind::TraitMethodImpl { method, trait_typ_args, impl_path, .. } = &function.x.kind
+    else {
         panic!("dyn_spec_fn_axiom expects TraitMethodImpl");
     };
+    // The dyn type on the left-hand side binds the trait's associated types to this impl's
+    // definitions of them: impl T for t0 { type A = a; } ==> dyn T<A = a>.
+    let binding_names = &ctx.reached_dyn_traits[trait_path];
+    let mut bindings: Vec<(Ident, Typ)> = Vec::new();
+    for name in binding_names.iter() {
+        match ctx.assoc_type_impls_by_impl.get(impl_path).and_then(|m| m.get(name)) {
+            Some(typ) => bindings.push((name.clone(), typ.clone())),
+            // Without the impl's definition of a bound associated type there is no dyn type
+            // to state the axiom for; omitting the axiom is sound (it only adds knowledge).
+            None => return,
+        }
+    }
+    let bindings = Arc::new(bindings);
     let typ_args =
         trait_method_impl_typ_args(&ctx.func_map[method], trait_typ_args, &function.x.typ_params);
     let typ_ids: Vec<air::ast::Expr> =
@@ -1450,8 +1760,12 @@ pub(crate) fn dyn_spec_fn_axiom(
         rhs_args.extend(typ_to_ids(ctx, targ));
         if n == 0 {
             let typ_args_no_self = Arc::new(trait_typ_args.iter().skip(1).cloned().collect());
-            let dyn_typ =
-                Arc::new(TypX::Dyn(trait_path.clone(), typ_args_no_self, Arc::new(vec![])));
+            let dyn_typ = Arc::new(TypX::Dyn(
+                trait_path.clone(),
+                typ_args_no_self,
+                Arc::new(vec![]),
+                bindings.clone(),
+            ));
             lhs_args.extend(typ_to_ids(ctx, &dyn_typ));
         } else {
             lhs_args.extend(typ_to_ids(ctx, targ));
@@ -1531,9 +1845,15 @@ pub(crate) fn dyn_auto_trait_spec_fn_axioms(
     assert!(typ_params.len() > n_trait);
     let typ_args: Vec<Typ> =
         typ_params.iter().map(|x| Arc::new(TypX::TypParam(x.clone()))).collect();
+    // With associated-type bindings the dyn type also depends on the bound types, which this
+    // axiom does not quantify over. Omitting the axiom is sound: it only adds knowledge.
+    if ctx.reached_dyn_traits.get(dyn_trait_path).map_or(true, |b| !b.is_empty()) {
+        return;
+    }
     let dyn_typ = Arc::new(TypX::Dyn(
         dyn_trait_path.clone(),
         Arc::new(typ_args[1..1 + n_trait].to_vec()),
+        Arc::new(vec![]),
         Arc::new(vec![]),
     ));
     let dyn_ids = typ_to_ids(ctx, &dyn_typ);
@@ -2121,7 +2441,7 @@ pub fn get_dyn_traits(krate: &Krate) -> HashSet<Path> {
     use crate::ast_visitor::{AstVisitor, WalkTypVisitorEnv};
     let mut dyn_traits: HashSet<Path> = HashSet::new();
     let ft = &|dyn_traits: &mut HashSet<Path>, typ: &Typ| {
-        if let TypX::Dyn(trait_path, _, _) = &**typ {
+        if let TypX::Dyn(trait_path, _, _, _) = &**typ {
             dyn_traits.insert(trait_path.clone());
         }
         Ok(())
@@ -2147,7 +2467,7 @@ fn check_dyn_spec(f: &Function) -> Result<(), ()> {
         fn is_receiver_place(&self, place: &Place) -> bool {
             match &place.x {
                 PlaceX::Local(v) => self.receiver == Some(v),
-                PlaceX::DerefMut(p) => self.is_receiver_place(p),
+                PlaceX::DerefMut(p) | PlaceX::DerefValue(_, _, p) => self.is_receiver_place(p),
                 PlaceX::Temporary(e) => self.is_receiver_expr(e),
                 _ => false,
             }

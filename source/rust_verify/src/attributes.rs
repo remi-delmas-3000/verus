@@ -290,6 +290,9 @@ pub(crate) enum Attr {
     VerusMacro,
     // parse function to get header, but don't verify body
     ExternalBody,
+    TrustedLoanDependency(Span, String),
+    TrustedLoanPreservesMonitor,
+    TrustedLoanContainerTransfer(Span, vir::ast::LoanContainerTransfer),
     // don't parse function; function can't be called directly from verified code
     External,
     // opposite of External; verify item even if it's declared without VerusMacro
@@ -551,6 +554,36 @@ pub(crate) fn parse_attrs(
                 AttrTree::Fun(_, name, None) if name == "all_triggers" => v.push(Attr::AllTriggers),
                 AttrTree::Fun(_, arg, None) if arg == "verus_macro" => v.push(Attr::VerusMacro),
                 AttrTree::Fun(_, arg, None) if arg == "external_body" => v.push(Attr::ExternalBody),
+                AttrTree::Fun(_, name, None) if name == "trusted_loan_preserves_monitor" => {
+                    v.push(Attr::TrustedLoanPreservesMonitor)
+                }
+                AttrTree::Fun(span, name, args) if name == "trusted_loan_container_transfer" => {
+                    use vir::ast::LoanContainerTransfer::*;
+                    let transfer = match args.as_deref() {
+                        Some([AttrTree::Fun(_, s, None)]) if s == "initialized_payload" => InitializedPayload,
+                        Some([AttrTree::Fun(_, s, None)]) if s == "vec_slice" => VecSlice,
+                        Some([AttrTree::Fun(_, s, None)]) if s == "slice_element" => SliceElement,
+                        Some([AttrTree::Fun(_, s, None)]) if s == "option_payload" => OptionPayload,
+                        Some([AttrTree::Fun(_, s, None)]) if s == "tracked_map_borrow" => TrackedMapBorrow,
+                        Some([AttrTree::Fun(_, s, None)]) if s == "tracked_map_insert" => TrackedMapInsert,
+                        Some([AttrTree::Fun(_, s, None)]) if s == "tracked_map_remove" => TrackedMapRemove,
+                        _ => return err_span(*span, "unknown trusted loan container operation"),
+                    };
+                    v.push(Attr::TrustedLoanContainerTransfer(*span, transfer));
+                }
+                AttrTree::Fun(span, name, args) if name == "trusted_loan_dependency" => {
+                    match args.as_deref() {
+                        Some([AttrTree::Fun(_, param, None)]) => {
+                            v.push(Attr::TrustedLoanDependency(*span, param.clone()))
+                        }
+                        _ => {
+                            return err_span(
+                                *span,
+                                "expected the name of the borrowed tracked parameter",
+                            );
+                        }
+                    }
+                }
                 AttrTree::Fun(_, arg, None) if arg == "external" => v.push(Attr::External),
                 AttrTree::Fun(_, arg, None) if arg == "verify" => {
                     report_deprecated(
@@ -1364,6 +1397,9 @@ pub(crate) struct ExternalAttrs {
 
 #[derive(Debug, Clone)]
 pub(crate) struct VerifierAttrs {
+    pub(crate) trusted_loan_dependency: Option<String>,
+    pub(crate) trusted_loan_preserves_monitor: bool,
+    pub(crate) trusted_loan_container_transfer: Option<vir::ast::LoanContainerTransfer>,
     pub(crate) verus_macro: bool,
     pub(crate) external_body: bool,
     pub(crate) opaque: bool,
@@ -1573,6 +1609,9 @@ pub(crate) fn get_verifier_attrs_maybe_check(
     do_check: bool,
 ) -> Result<VerifierAttrs, VirErr> {
     let mut vs = VerifierAttrs {
+        trusted_loan_dependency: None,
+        trusted_loan_preserves_monitor: false,
+        trusted_loan_container_transfer: None,
         verus_macro: false,
         external_body: false,
         opaque: false,
@@ -1641,6 +1680,17 @@ pub(crate) fn get_verifier_attrs_maybe_check(
         match attr {
             Attr::VerusMacro => vs.verus_macro = true,
             Attr::ExternalBody => vs.external_body = true,
+            Attr::TrustedLoanPreservesMonitor => vs.trusted_loan_preserves_monitor = true,
+            Attr::TrustedLoanContainerTransfer(span, kind) => {
+                if vs.trusted_loan_container_transfer.replace(kind).is_some() {
+                    return err_span(span, "duplicate trusted_loan_container_transfer");
+                }
+            }
+            Attr::TrustedLoanDependency(span, name) => {
+                if vs.trusted_loan_dependency.replace(name).is_some() {
+                    return err_span(span, "duplicate trusted_loan_dependency");
+                }
+            }
             Attr::ExternalFnSpecification => vs.external_fn_specification = true,
             Attr::ExternalTypeSpecification => vs.external_type_specification = true,
             Attr::ExternalTraitSpecification(assoc) => {

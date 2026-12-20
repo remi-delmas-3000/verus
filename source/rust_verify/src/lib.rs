@@ -5,6 +5,7 @@
 // available to cargo
 extern crate rustc_driver;
 
+extern crate rustc_abi;
 extern crate rustc_arena;
 extern crate rustc_ast;
 extern crate rustc_data_structures;
@@ -49,6 +50,7 @@ pub mod file_loader;
 mod fn_call_to_vir;
 mod hir_hide_reveal_rewrite;
 mod import_export;
+mod loan_signature;
 mod mir_drops;
 mod no_cheating;
 mod observers;

@@ -527,6 +527,8 @@ struct Record {
     type_inv_info: TypeInvInfo,
     read_kind_finals: ReadKindFinals,
     var_modes: HashMap<VarIdent, Mode>,
+    /// Control-flow expressions whose selected value can carry an ownership obligation.
+    retained_joins: HashMap<crate::messages::AstId, bool>,
     /// Modes of all PlaceX::Temporary nodes
     temporary_modes: HashMap<crate::messages::AstId, Mode>,
     /// Modes of the ImplicitReborrow nodes
@@ -1492,6 +1494,17 @@ fn check_place_rec_inner(
     outer_proph: &Proph,
 ) -> Result<(Mode, Proph), VirErr> {
     match &place.x {
+        PlaceX::DerefValue(_, _, p) => check_place_rec_inner(
+            ctxt,
+            record,
+            typing,
+            note,
+            outer_mode,
+            p,
+            access,
+            expect,
+            outer_proph,
+        ),
         PlaceX::Field(FieldOpr { datatype, variant, field, get_variant, check }, p) => {
             let (mode, proph) = check_place_rec(
                 ctxt,
@@ -1791,6 +1804,7 @@ fn ok_to_assign_exec_place_in_erased_code(ctxt: &Ctxt, place: &Place, typ: &Typ)
             }
             PlaceX::Field(_, p)
             | PlaceX::ModeUnwrap(p, _)
+            | PlaceX::DerefValue(_, _, p)
             | PlaceX::WithExpr(_, p)
             | PlaceX::UserDefinedTypInvariantObligation(p, _)
             | PlaceX::Index(p, ..) => {
@@ -1872,6 +1886,11 @@ fn check_expr(
     expr: &Expr,
     outer_proph: &Proph,
 ) -> Result<(Mode, Proph), VirErr> {
+    if matches!(&expr.x, ExprX::If(..) | ExprX::Match(..)) {
+        let owns = outer_mode != Mode::Spec && expect.0 != Mode::Spec
+            && !typing.in_pure && !typing.in_proof_in_spec;
+        record.retained_joins.entry(expr.span.id).and_modify(|ok| *ok &= owns).or_insert(owns);
+    }
     if let Some(r) = outer_reason_by_expr_kind(expr) {
         outer_proph.outer_check(&expr.span, r)?;
     }
@@ -4010,6 +4029,7 @@ fn check_function_inner(
         type_inv_info,
         read_kind_finals,
         var_modes,
+        retained_joins,
         temporary_modes,
         infer_spec_for_implicit_reborrows,
         mut_bor_place_modes,
@@ -4020,6 +4040,7 @@ fn check_function_inner(
     *type_inv_info = TypeInvInfo { ctor_needs_check: HashMap::new() };
     *read_kind_finals = HashMap::new();
     *var_modes = HashMap::new();
+    retained_joins.clear();
     *temporary_modes = HashMap::new();
     *infer_spec_for_implicit_reborrows = None;
     *mut_bor_place_modes = HashMap::new();
@@ -4387,6 +4408,7 @@ pub fn check_function(
         type_inv_info,
         read_kind_finals: HashMap::new(),
         var_modes: HashMap::new(),
+        retained_joins: HashMap::new(),
         temporary_modes: HashMap::new(),
         infer_spec_for_implicit_reborrows: None,
         mut_bor_place_modes: HashMap::new(),
@@ -4420,6 +4442,11 @@ pub fn check_function(
             resolution_info = Some(crate::resolution_inference::ResolutionInfo {
                 read_kind_finals: record.read_kind_finals,
                 var_modes: record.var_modes,
+                closure_moves: HashMap::new(),
+                elided_mut_borrows: HashMap::new(),
+                pointer_coercions: HashMap::new(),
+                direct_calls: HashSet::new(),
+                retained_joins: record.retained_joins,
                 temporary_modes: record.temporary_modes,
                 typ_inv_info: record.type_inv_info,
                 dual_mode,

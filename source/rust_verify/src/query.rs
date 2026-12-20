@@ -532,13 +532,35 @@ impl<'tcx> Query<'tcx> {
 
         // Mode checking
 
-        let (function, erasure_modes, resolution_info) = vir::modes::check_function(
+        let (function, erasure_modes, mut resolution_info) = vir::modes::check_function(
             function_stubs.clone(),
             initial_wf.lookup.clone(),
             &function,
             &lookup,
         )
         .map_err(|e| self.emit_errors(e))?;
+        vir::loan_check::check_surface_context(&function, self.args.check_loans)
+            .map_err(|e| self.emit_error(e))?;
+        // Rule FP: coercions that drop an implied bound are recorded in both modes.
+        if let Some(info) = &mut resolution_info {
+            info.pointer_coercions = self.get_erasure_info(fun)?.pointer_coercions.clone();
+            info.direct_calls = self.get_erasure_info(fun)?.direct_calls.clone();
+            if let Some(body) = &function.x.body {
+                vir::loan_check::check_fn_pointer_uses(body, info, &function.span)
+                    .map_err(|e| self.emit_error(e))?;
+            }
+        } else if !self.get_erasure_info(fun)?.pointer_coercions.is_empty() {
+            return Err(self.emit_error(vir::messages::error(
+                &function.span,
+                "a function-pointer coercion that drops an implied bound needs a checked body",
+            )));
+        }
+        if self.args.check_loans
+            && let Some(info) = &mut resolution_info
+        {
+            info.elided_mut_borrows = self.get_erasure_info(fun)?.elided_mut_borrows.clone();
+            vir::loan_check::record_closure_moves(&function, info, &self.get_erasure_info(fun)?.closure_moves);
+        }
         let erasure_modes = Arc::new(erasure_modes);
         let resolution_info = resolution_info.map(Arc::new);
 
@@ -557,10 +579,15 @@ impl<'tcx> Query<'tcx> {
         let pre_crate = self.get_pre_crate()?;
         let mut cratex = (*pre_crate.krate_without_funs).clone();
         let mut found_err = None;
+        let prepare_dependencies = self.args.check_loans || self.args.vstd == crate::config::Vstd::IsVstd;
+        let mut loan_infos = HashMap::new();
         let mut all_dyn_compatability_checks = vec![initial_wf_results.dyn_compatability_checks];
         for stub in pre_crate.infos.iter().flat_map(|info| info.iter_stubs()) {
             match self.get_checked_function(&stub.x.name) {
-                Ok((function, _, _, dyn_compatability_checks)) => {
+                Ok((function, _, info, dyn_compatability_checks)) => {
+                    if prepare_dependencies && let Some(info) = info {
+                        loan_infos.insert(function.x.name.clone(), info);
+                    }
                     cratex.functions.push(function);
                     all_dyn_compatability_checks.push(dyn_compatability_checks);
                 }
@@ -582,6 +609,9 @@ impl<'tcx> Query<'tcx> {
 
         let other_vir_crates = self.get_other_vir_crates()?;
         let merged_traits = self.get_merged_traits()?;
+        if prepare_dependencies {
+            vir::loan_check::record_checked_dependencies(&mut cratex.functions, &loan_infos, &other_vir_crates);
+        }
         vir::traits::set_krate_dyn_compatibility(&other_vir_crates, &merged_traits, &mut cratex)
             .map_err(|e| self.emit_error(e))?;
         let krate = Arc::new(cratex);
@@ -637,6 +667,7 @@ impl<'tcx> Query<'tcx> {
             None,
             false,
             false,
+            self.args.check_loans.then(vir::loan_check::model_module).as_ref(),
         );
 
         // Demote external traits
@@ -663,6 +694,23 @@ impl<'tcx> Query<'tcx> {
             }
         }
         let krate = krate_infer_resolution(&krate, &res_infos).map_err(|e| self.emit_errors(e))?;
+
+        let krate = if self.args.check_loans {
+            let (instrumented, coverage) = vir::loan_check::instrument(
+                &krate,
+                &res_infos,
+                crate::rust_to_vir_adts::confirmed_loan_layouts(&pre_crate.ctxt, &krate),
+                crate::driver::verifies_entire_crate(&self.args) && !self.args.no_verify,
+            )
+            .map_err(|e| self.emit_error(e))?;
+            let mut details = self.func_details.lock().unwrap();
+            for (fun, status) in coverage {
+                details.entry(fun).or_default().physical_loans = Some(status);
+            }
+            instrumented
+        } else {
+            krate
+        };
 
         vir::well_formed::check_crate_merged(&krate).map_err(|e| self.emit_error(e))?;
 

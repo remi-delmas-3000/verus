@@ -61,6 +61,9 @@ pub enum ResolvedCall {
     BracesCtor(Path, vir::ast::Ident, Arc<Vec<vir::ast::Ident>>, bool),
     /// The call is to a dynamically computed function, and is exec
     NonStaticExec,
+    /// A call through a function pointer whose coercion source is the given expression
+    /// (rule FP, checker A): borrow-checked as a direct call of the source item.
+    NonStaticExecDirect(HirId),
     /// The call is to a dynamically computed function, and is proof
     NonStaticProof(Arc<Vec<Mode>>),
     /// Erase the node and all subtrees completely. Suitable for ad hoc directives
@@ -174,6 +177,7 @@ fn resolved_call_to_call_erase(
             Some(_) | None => CallErasure::Call(NodeErase::Keep),
         },
         ResolvedCall::NonStaticExec => CallErasure::keep_all(),
+        ResolvedCall::NonStaticExecDirect(source) => CallErasure::DirectTarget(*source),
         ResolvedCall::NonStaticProof(_modes) => CallErasure::Call(NodeErase::Keep),
         ResolvedCall::MiscCall(misc_call) => match misc_call {
             MiscCall::IntIntrinsic => CallErasure::Call(NodeErase::Erase),

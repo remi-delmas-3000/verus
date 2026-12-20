@@ -380,8 +380,12 @@ fn fn_call_or_assoc_const_to_vir<'tcx>(
 
     let typ_args = mk_typ_args(bctx, node_substs, f, expr.span)?;
     let impl_paths = get_impl_paths(bctx, f, node_substs, None, const_var, expr.span)?;
-    let call_target_attrs =
-        vir::ast::CallTargetAttrs { autospec: autospec_usage, assume_external_allowed, const_var };
+    let call_target_attrs = vir::ast::CallTargetAttrs {
+        array_to_slice_coercion: false,
+        autospec: autospec_usage,
+        assume_external_allowed,
+        const_var,
+    };
     let target = CallTarget::Fun(target_kind, name, typ_args, impl_paths, call_target_attrs);
     Ok(bctx.spanned_typed_new(
         expr.span,
@@ -524,6 +528,7 @@ pub(crate) fn call_overloaded_method<'tcx>(
     let typ_args = mk_typ_args(bctx, trait_args, trait_fun_id, span)?;
     let impl_paths = get_impl_paths(bctx, trait_fun_id, trait_args, None, false, span)?;
     let call_target_attrs = vir::ast::CallTargetAttrs {
+        array_to_slice_coercion: false,
         autospec: autospec_usage,
         assume_external_allowed: false,
         const_var: false,
@@ -2552,7 +2557,7 @@ fn uncompilable_verus_fn(verus_item: &VerusItem) -> bool {
 fn is_place_ok_for_spec_after_borrow(place: &Place) -> bool {
     match &place.x {
         PlaceX::Local(_) => true,
-        PlaceX::DerefMut(p) => is_place_ok_for_spec_after_borrow(p),
+        PlaceX::DerefMut(p) | PlaceX::DerefValue(_, _, p) => is_place_ok_for_spec_after_borrow(p),
         PlaceX::Field(opr, p) => {
             matches!(opr.check, VariantCheck::None) && is_place_ok_for_spec_after_borrow(p)
         }

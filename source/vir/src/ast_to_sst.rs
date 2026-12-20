@@ -3858,6 +3858,7 @@ pub(crate) fn expr_to_stm_opt(
         }
         ExprX::Await(e) => {
             let attrs = crate::ast::CallTargetAttrs {
+                array_to_slice_coercion: false,
                 autospec: AutospecUsage::Final,
                 const_var: false,
                 assume_external_allowed: false,
@@ -4444,7 +4445,9 @@ fn place_is_simple(place: &Place) -> bool {
     match &place.x {
         PlaceX::Local(_) => true,
         PlaceX::Temporary(_) => true,
-        PlaceX::DerefMut(p) | PlaceX::ModeUnwrap(p, _) => place_is_simple(p),
+        PlaceX::DerefMut(p) | PlaceX::ModeUnwrap(p, _) | PlaceX::DerefValue(_, _, p) => {
+            place_is_simple(p)
+        }
         PlaceX::Field(field_opr, p) => {
             matches!(field_opr.check, VariantCheck::None) && place_is_simple(p)
         }
@@ -4486,7 +4489,9 @@ fn place_to_exp_simple(
             let exp = to_exp_or_return_never!(v, stms);
             Ok((stms, Maybe::Some(exp)))
         }
-        PlaceX::ModeUnwrap(p, _) => place_to_exp_simple(ctx, state, p),
+        PlaceX::ModeUnwrap(p, _) | PlaceX::DerefValue(_, _, p) => {
+            place_to_exp_simple(ctx, state, p)
+        }
         PlaceX::DerefMut(p) => {
             let (stms, e) = place_to_exp_simple(ctx, state, p)?;
             let e = unwrap_or_return_never!(e, stms);
@@ -4633,7 +4638,9 @@ fn place_to_exp_pair_rec(
 
             Ok((stms, exps))
         }
-        PlaceX::ModeUnwrap(p, _mode) => place_to_exp_pair_rec(ctx, state, p),
+        PlaceX::ModeUnwrap(p, _) | PlaceX::DerefValue(_, _, p) => {
+            place_to_exp_pair_rec(ctx, state, p)
+        }
         PlaceX::Index(p, idx, kind, bounds_check) => {
             let (mut stms, exps) = place_to_exp_pair_rec(ctx, state, p)?;
             let (e1, e2, obligations, mut wf) = unwrap_or_return_never!(exps, stms);

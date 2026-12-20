@@ -223,6 +223,7 @@ fn simplify_one_place(
     place: &Place,
 ) -> Result<Place, VirErr> {
     match &place.x {
+        PlaceX::DerefValue(_, _, p) => Ok(p.clone()),
         PlaceX::Local(x) => Ok(place.new_x(PlaceX::Local(rename_var(state, scope_map, x)))),
         _ => Ok(place.clone()),
     }
@@ -265,6 +266,7 @@ fn place_to_pure_place_rec(state: &mut State, place: &Place) -> (Vec<Stmt>, Plac
                 SpannedTyped::new(&place.span, &place.typ, PlaceX::Field(field_opr.clone(), p1));
             (stmts, p2, wf)
         }
+        PlaceX::DerefValue(_, _, p) => place_to_pure_place_rec(state, p),
         PlaceX::DerefMut(p) => {
             let (stmts, p1, wf) = place_to_pure_place_rec(state, p);
             let p2 = SpannedTyped::new(&place.span, &place.typ, PlaceX::DerefMut(p1));
@@ -377,6 +379,7 @@ fn simplify_one_expr(
         }
         ExprX::ConstVar(x, autospec) => {
             let call_target_attrs = crate::ast::CallTargetAttrs {
+                array_to_slice_coercion: false,
                 autospec: *autospec,
                 const_var: true,
                 assume_external_allowed: false,
@@ -1674,6 +1677,7 @@ pub fn simplify_krate(ctx: &mut GlobalCtx, krate: &Krate) -> Result<Krate, VirEr
         };
         let variants = Arc::new(vec![variant]);
         let datatypex = DatatypeX {
+            loan_layout: None,
             name: Dt::Tuple(arity),
             proxy: None,
             visibility,
@@ -1745,6 +1749,7 @@ pub fn simplify_krate(ctx: &mut GlobalCtx, krate: &Krate) -> Result<Krate, VirEr
                 .collect(),
         );
         let datatypex = DatatypeX {
+            loan_layout: None,
             name: Dt::Path(closure.path.clone()),
             proxy: None,
             visibility,

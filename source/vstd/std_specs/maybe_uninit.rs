@@ -42,6 +42,7 @@ pub assume_specification<T>[ MaybeUninit::<T>::assume_init ](m: MaybeUninit<T>) 
     opens_invariants none
     no_unwind;
 
+#[verifier::trusted_loan_container_transfer(initialized_payload)]
 pub assume_specification<T>[ MaybeUninit::<T>::assume_init_ref ](m: &MaybeUninit<T>) -> (ret: &T)
     requires m.mem_contents().is_init(),
     ensures ret == m.mem_contents().value(),

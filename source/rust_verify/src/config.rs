@@ -45,6 +45,7 @@ const OPT_VERIFY_ROOT: &str = "verify-root";
 const OPT_VERIFY_MODULE: &str = "verify-module";
 const OPT_VERIFY_ONLY_MODULE: &str = "verify-only-module";
 const OPT_VERIFY_FUNCTION: &str = "verify-function";
+const OPT_CHECK_LOANS: &str = "check-loans";
 const OPT_NO_LIFETIME: &str = "no-lifetime";
 const OPT_NO_TRAIT_CONFLICTS: &str = "no-trait-conflicts";
 const OPT_NO_ERASURE_CHECK: &str = "no-erasure-check";
@@ -58,6 +59,7 @@ const LOG_VIR: &str = "vir";
 const LOG_VIR_SIMPLE: &str = "vir-simple";
 const LOG_VIR_POLY: &str = "vir-poly";
 const LOG_VIR_SST: &str = "vir-sst";
+const LOG_VIR_SST_JSON: &str = "vir-sst-json";
 const LOG_VIR_OPTION: &str = "vir-option";
 const LOG_TRAIT_CONFLICTS: &str = "trait-conflicts";
 const LOG_INTERPRETER: &str = "interpreter";
@@ -73,6 +75,7 @@ const LOG_ITEMS: &[(&str, &str)] = &[
     (LOG_VIR_SIMPLE, "Log simplified VIR"),
     (LOG_VIR_POLY, "Log poly VIR"),
     (LOG_VIR_SST, "Log SST"),
+    (LOG_VIR_SST_JSON, "Export structured SST function trees as JSON"),
     (
         LOG_VIR_OPTION,
         "Set VIR logging option (e.g. `--log vir-option=no_span+no_type`. Available options: `compact` `no_span` `no_type` `no_encoding` `no_fn_details`) (default: verbose)",
@@ -158,6 +161,7 @@ pub struct LogArgs {
     pub log_vir_simple: bool,
     pub log_vir_poly: bool,
     pub log_vir_sst: bool,
+    pub log_vir_sst_json: bool,
     pub vir_log_option: VirLogOption,
     pub log_trait_conflicts: bool,
     pub log_interpreter: bool,
@@ -196,6 +200,7 @@ pub struct ArgsX {
     pub no_external_by_default: bool,
     pub no_verify: bool,
     pub build_sst: bool,
+    pub check_loans: bool,
     pub no_lifetime: bool,
     pub no_trait_conflicts: bool,
     pub no_erasure_check: bool,
@@ -247,6 +252,7 @@ impl ArgsX {
             no_external_by_default: Default::default(),
             no_verify: Default::default(),
             build_sst: Default::default(),
+            check_loans: false,
             no_lifetime: Default::default(),
             no_trait_conflicts: Default::default(),
             no_erasure_check: Default::default(),
@@ -370,6 +376,10 @@ pub struct VerusCli {
     /// Always build SST even if no-verify is set
     #[arg(long)]
     pub build_sst: bool,
+
+    /// Insert experimental VIR loan-checking obligations (partial coverage)
+    #[arg(long)]
+    pub check_loans: bool,
 
     /// Do not run lifetime checking on proofs
     #[arg(long)]
@@ -785,6 +795,7 @@ pub fn parse_args_with_imports(
         no_external_by_default: cli.no_external_by_default,
         no_verify: cli.no_verify,
         build_sst: cli.build_sst,
+        check_loans: cli.check_loans,
         no_lifetime: cli.no_lifetime,
         no_trait_conflicts: cli.no_trait_conflicts,
         no_erasure_check: cli.no_erasure_check,
@@ -805,6 +816,7 @@ pub fn parse_args_with_imports(
             log_vir_simple: log.contains_key(LOG_VIR_SIMPLE),
             log_vir_poly: log.contains_key(LOG_VIR_POLY),
             log_vir_sst: log.contains_key(LOG_VIR_SST),
+            log_vir_sst_json: log.contains_key(LOG_VIR_SST_JSON),
             vir_log_option: {
                 if let Some(oo) = log.get(LOG_VIR_OPTION) {
                     let Some(oo) = oo else {
@@ -907,6 +919,7 @@ pub fn parse_args_with_imports(
             (OPT_VERIFY_MODULE, !cli.verify_module.is_empty()),
             (OPT_VERIFY_ONLY_MODULE, !cli.verify_only_module.is_empty()),
             (OPT_VERIFY_FUNCTION, cli.verify_function.is_some()),
+            (OPT_CHECK_LOANS, cli.check_loans),
             (OPT_NO_LIFETIME, cli.no_lifetime),
             (OPT_NO_ERASURE_CHECK, cli.no_erasure_check),
             (OPT_NO_TRAIT_CONFLICTS, cli.no_trait_conflicts),

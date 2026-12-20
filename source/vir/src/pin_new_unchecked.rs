@@ -81,6 +81,7 @@ fn place_root_local(place: &Place) -> Option<&VarIdent> {
         PlaceX::Local(x) => Some(x),
         PlaceX::Field(_, p)
         | PlaceX::DerefMut(p)
+        | PlaceX::DerefValue(_, _, p)
         | PlaceX::ModeUnwrap(p, _)
         | PlaceX::Index(p, _, _, _)
         | PlaceX::WithExpr(_, p)

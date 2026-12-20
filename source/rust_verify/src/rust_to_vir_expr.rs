@@ -1960,6 +1960,153 @@ fn open_au_block_to_vir<'tcx>(
     )))
 }
 
+/// Lower a coercion of a fn item or closure (`callable_ty`) to a function pointer type
+/// (`fn_ptr_ty`, modelled as `&dyn Fn(..)`, see `mid_ty_to_vir`) to `ToDyn` of the callable.
+fn fn_pointer_coercion_to_vir<'tcx>(
+    bctx: &BodyCtxt<'tcx>,
+    expr: &Expr<'tcx>,
+    arg: ExprOrPlace,
+    callable_ty: rustc_middle::ty::Ty<'tcx>,
+    fn_ptr_ty: rustc_middle::ty::Ty<'tcx>,
+) -> Result<ExprOrPlace, VirErr> {
+    if !matches!(callable_ty.kind(), TyKind::FnDef(..) | TyKind::Closure(..)) {
+        unsupported_err!(expr.span, format!("function pointer coercion from `{callable_ty:}`"));
+    }
+    let callable_vir_ty = bctx.mid_ty_to_vir(expr.span, &callable_ty)?;
+    // The impl paths of `callable_ty: Fn<Args>`, as for any dyn coercion. The pointer's
+    // late-bound regions are erased first, so that the clause has no escaping bound variables.
+    let tcx = bctx.ctxt.tcx;
+    let TyKind::FnPtr(sig_tys, hdr) = fn_ptr_ty.kind() else {
+        unsupported_err!(expr.span, format!("function pointer coercion to `{fn_ptr_ty:}`"));
+    };
+    let sig = tcx.instantiate_bound_regions_with_erased(sig_tys.with(*hdr));
+    let args_tuple = Ty::new_tup(tcx, sig.inputs());
+    let Some(fn_trait) = tcx.lang_items().fn_trait() else {
+        unsupported_err!(expr.span, "function pointer coercion without the Fn lang item");
+    };
+    let trait_ref = TraitRef::new(tcx, fn_trait, [callable_ty, args_tuple]);
+    let clause =
+        ClauseKind::Trait(TraitClause {
+            trait_ref,
+            polarity: rustc_middle::ty::ClausePolarity::Positive,
+        })
+        .upcast(tcx);
+    let impl_paths = crate::rust_to_vir_base::get_impl_paths_for_clauses(
+        tcx,
+        &bctx.ctxt.verus_items,
+        bctx.fun_id,
+        vec![(None, clause)],
+        None,
+        expr.span,
+    )?;
+    let arg = arg.consume(bctx, callable_ty);
+    let x = ExprX::UnaryOpr(UnaryOpr::ToDyn(callable_vir_ty, impl_paths), arg);
+    let expr_typ = bctx.mid_ty_to_vir(expr.span, &fn_ptr_ty)?;
+    let e = bctx.spanned_typed_new(expr.span, &expr_typ, x);
+    // Rules FP1 and FP2 (IMPLEMENTATION-DESIGN.md, "Function-pointer coercions").
+    let dropped = crate::loan_signature::dropped_bounds(tcx, callable_ty);
+    if !dropped.is_empty() {
+        let name = match callable_ty.kind() {
+            TyKind::FnDef(id, _) => format!("`{}`", tcx.def_path_str(*id)),
+            _ => "the closure".to_string(),
+        };
+        let bounds = dropped.iter().map(|b| format!("`{b}`")).collect::<Vec<_>>().join(", ");
+        let (plural, pronoun) = if dropped.len() == 1 { ("bound", "it") } else { ("bounds", "them") };
+        let message = format!(
+            "the coercion drops the implied {plural} {bounds} of {name}; rustc does not check {pronoun} where the pointer is called (rust#25860)"
+        );
+        let TyKind::FnDef(id, _) = callable_ty.kind() else {
+            return err_span(expr.span, message);
+        };
+        let TyKind::FnDef(_, target_args) = callable_ty.kind() else { unreachable!() };
+        // The pointer type as written on `let f: for<..> fn(..) = g;`: writeback erases
+        // the free regions of the adjusted type, the user annotation keeps them.
+        let written = match tcx.parent_hir_node(expr.hir_id) {
+            rustc_hir::Node::LetStmt(local) if local.init.is_some_and(|i| i.hir_id == expr.hir_id) => {
+                local.ty.and_then(|t| bctx.types.user_provided_types().get(t.hir_id)).and_then(|u| {
+                    match u.value.kind {
+                        rustc_middle::ty::UserTypeKind::Ty(t) => match t.kind() {
+                            TyKind::FnPtr(sig_tys, hdr) => Some(sig_tys.with(*hdr)),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                })
+            }
+            _ => None,
+        };
+        let pointer = written.unwrap_or_else(|| sig_tys.with(*hdr));
+        let mapped = crate::loan_signature::mapped_conditions(
+            tcx,
+            *id,
+            target_args.skip_binder(),
+            pointer,
+        )
+        .map_err(|why| {
+            vir::messages::error(
+                &bctx.ctxt.spans.to_air_span(expr.span),
+                format!("{message}; {why}"),
+            )
+        })?;
+        let target = Arc::new(vir::ast::FunX { path: bctx.ctxt.def_id_to_vir_path(*id) });
+        bctx.erasure_info.borrow_mut().pointer_coercions.insert(
+            e.span.id,
+            vir::resolution_inference::PointerCoercion {
+                target,
+                dropped,
+                conditions: mapped.conditions,
+                edges: mapped.edges,
+            },
+        );
+    }
+    Ok(ExprOrPlace::Expr(e))
+}
+
+/// Checker A of rule FP: the coercion source of a function-pointer callee.
+/// Follows immutable by-value `let` bindings (copies) back to the expression that
+/// carries the `ReifyFnPointer` adjustment, which typeck records with the item's
+/// `FnDef` type. A call through such a callee is lowered for borrow checking as a
+/// direct call of that item, so rustc checks the item's implied bounds at the call.
+pub(crate) fn fn_pointer_source<'tcx>(
+    bctx: &BodyCtxt<'tcx>,
+    mut e: &'tcx Expr<'tcx>,
+) -> Result<Option<&'tcx Expr<'tcx>>, VirErr> {
+    let tcx = bctx.ctxt.tcx;
+    for _ in 0..64 {
+        if let ExprKind::Cast(inner, _) = e.kind {
+            e = inner;
+        }
+        let reified = bctx.types.expr_adjustments(e).iter().any(|a| {
+            matches!(a.kind, Adjust::Pointer(PointerCoercion::ReifyFnPointer(_)))
+        });
+        if reified && matches!(bctx.types.expr_ty(e).kind(), TyKind::FnDef(..)) {
+            return Ok(Some(e));
+        }
+        let ExprKind::Path(rustc_hir::QPath::Resolved(None, path)) = e.kind else {
+            return Ok(None);
+        };
+        let Res::Local(binding) = path.res else { return Ok(None) };
+        let rustc_hir::Node::Pat(pat) = tcx.hir_node(binding) else { return Ok(None) };
+        let rustc_hir::PatKind::Binding(rustc_hir::BindingMode::NONE, _, _, None) = pat.kind
+        else {
+            return Ok(None);
+        };
+        let rustc_hir::Node::LetStmt(local) = tcx.parent_hir_node(pat.hir_id) else {
+            return Ok(None);
+        };
+        match local.init {
+            Some(init) => e = init,
+            None => return Ok(None),
+        }
+    }
+    // Requirement 19: reaching the lookup bound is a blocking error, not a
+    // silent fall-through to an unchecked indirect call.
+    err_span(
+        e.span,
+        "loan check: this function-pointer callee was not traced to its source within 64 `let` steps;          the lookup bound is an error (rust#25860)",
+    )
+}
+
 pub(crate) fn expr_to_vir_with_adjustments<'tcx>(
     bctx: &BodyCtxt<'tcx>,
     expr: &Expr<'tcx>,
@@ -2335,6 +2482,9 @@ pub(crate) fn expr_to_vir_with_adjustments<'tcx>(
                 let autospec_usage =
                     if bctx.in_ghost { AutospecUsage::IfMarked } else { AutospecUsage::Final };
                 let call_target_attrs = vir::ast::CallTargetAttrs {
+                    array_to_slice_coercion: bctx.ctxt.cmd_line_args.check_loans
+                        && (fun == vir::fun!(CrateId::Vstd => "array"; "array_as_slice")
+                            || fun == vir::fun!(CrateId::Vstd => "array"; "ref_mut_array_unsizing_coercion")),
                     autospec: autospec_usage,
                     const_var: false,
                     assume_external_allowed: false,
@@ -2369,6 +2519,15 @@ pub(crate) fn expr_to_vir_with_adjustments<'tcx>(
             ));
             Arc::make_mut(&mut new_expr).typ = typ;
             Ok(ExprOrPlace::Expr(new_expr))
+        }
+        Adjust::Pointer(
+            PointerCoercion::ReifyFnPointer(_) | PointerCoercion::ClosureFnPointer(_),
+        ) => {
+            // fn item or non-capturing closure to function pointer: the pointer is modelled
+            // as `&dyn Fn(..)`, so this is the dyn coercion of the function/closure value.
+            let ty1 = get_inner_ty();
+            let arg = expr_to_vir_with_adjustments(bctx, expr, adjustments, adjustment_idx - 1)?;
+            fn_pointer_coercion_to_vir(bctx, expr, arg, ty1, adjustment.target)
         }
         Adjust::Pointer(_cast) => {
             unsupported_err!(expr.span, "casting a pointer (here the cast is implicit)")
@@ -2710,6 +2869,11 @@ pub(crate) fn expr_to_vir_innermost<'tcx>(
                             let r = ResolvedCall::NonStaticProof(arg_modes.clone());
                             let k = vir::ast::CallTargetKind::ProofFn(arg_modes, ret_mode);
                             (k, r)
+                        } else if matches!(fun_ty.kind(), TyKind::FnPtr(..))
+                            && let Some(source) = fn_pointer_source(bctx, fun)?
+                        {
+                            let r = ResolvedCall::NonStaticExecDirect(source.hir_id);
+                            (vir::ast::CallTargetKind::Static, r)
                         } else {
                             (vir::ast::CallTargetKind::Static, ResolvedCall::NonStaticExec)
                         };
@@ -2748,6 +2912,7 @@ pub(crate) fn expr_to_vir_innermost<'tcx>(
 
                         let typ_args = Arc::new(vec![tup_typ, ret_typ, fun_typ]);
                         let call_target_attrs = vir::ast::CallTargetAttrs {
+                            array_to_slice_coercion: false,
                             autospec: AutospecUsage::Final,
                             const_var: false,
                             assume_external_allowed: false,
@@ -2765,6 +2930,8 @@ pub(crate) fn expr_to_vir_innermost<'tcx>(
                         )
                     };
 
+                    let direct =
+                        matches!(&resolved_call, ResolvedCall::NonStaticExecDirect(_));
                     {
                         let mut erasure_info = bctx.erasure_info.borrow_mut();
                         erasure_info.resolved_calls.push((
@@ -2775,7 +2942,7 @@ pub(crate) fn expr_to_vir_innermost<'tcx>(
                         ));
                     }
 
-                    Ok(ExprOrPlace::Expr(bctx.spanned_typed_new(
+                    let call = bctx.spanned_typed_new(
                         expr.span,
                         &expr_typ,
                         ExprX::Call {
@@ -2784,7 +2951,14 @@ pub(crate) fn expr_to_vir_innermost<'tcx>(
                             post_args: None,
                             body: None,
                         },
-                    )))
+                    );
+                    // Requirement 15: the loan pass reconciles the calls it
+                    // accepts against this set; a call it accepts that checker A
+                    // did not lower as a direct call is an error there.
+                    if direct {
+                        bctx.erasure_info.borrow_mut().direct_calls.insert(call.span.id);
+                    }
+                    Ok(ExprOrPlace::Expr(call))
                 }
             }
         }
@@ -2821,6 +2995,7 @@ pub(crate) fn expr_to_vir_innermost<'tcx>(
                 let autospec_usage =
                     if bctx.in_ghost { AutospecUsage::IfMarked } else { AutospecUsage::Final };
                 let call_target_attrs = vir::ast::CallTargetAttrs {
+                    array_to_slice_coercion: false,
                     autospec: autospec_usage,
                     const_var: false,
                     assume_external_allowed: false,
@@ -2867,6 +3042,15 @@ pub(crate) fn expr_to_vir_innermost<'tcx>(
 
             if let Some(expr) = maybe_do_ptr_cast(bctx, expr, source, &source_vir_expr)? {
                 return Ok(ExprOrPlace::Expr(expr));
+            }
+
+            // `foo as fn(A) -> R` / `|x| .. as fn(A) -> R`: the dyn coercion of the callable
+            // (see fn_pointer_coercion_to_vir).
+            let to_ty = bctx.types.expr_ty(expr);
+            if matches!(to_ty.kind(), TyKind::FnPtr(..))
+                && matches!(source_ty.kind(), TyKind::FnDef(..) | TyKind::Closure(..))
+            {
+                return fn_pointer_coercion_to_vir(bctx, expr, source_vir, source_ty, to_ty);
             }
 
             match (&*undecorate_typ(source_vir_ty), &*undecorate_typ(&to_vir_ty)) {
@@ -2934,6 +3118,7 @@ pub(crate) fn expr_to_vir_innermost<'tcx>(
                     let autospec_usage =
                         if bctx.in_ghost { AutospecUsage::IfMarked } else { AutospecUsage::Final };
                     let call_target_attrs = vir::ast::CallTargetAttrs {
+                        array_to_slice_coercion: false,
                         autospec: autospec_usage,
                         const_var: false,
                         assume_external_allowed: false,
@@ -3115,8 +3300,13 @@ pub(crate) fn expr_to_vir_innermost<'tcx>(
                         let inner = if mutbl {
                             deref_mut(bctx, expr.span, &inner)?
                         } else {
-                            // Implicit immut-deref
-                            inner
+                            value_deref(
+                                bctx,
+                                expr.span,
+                                vir::ast::ValueDeref::Shared,
+                                *inner_ty,
+                                &inner,
+                            )?
                         };
 
                         let mwm = if is_tracked {
@@ -3881,6 +4071,7 @@ pub(crate) fn expr_to_vir_innermost<'tcx>(
 
                 let e = if let Some((fun, typ_args)) = fun_typ_args {
                     let call_target_attrs = vir::ast::CallTargetAttrs {
+                        array_to_slice_coercion: false,
                         autospec: AutospecUsage::Final,
                         const_var: false,
                         assume_external_allowed: false,
@@ -4815,7 +5006,47 @@ pub(crate) fn closure_to_vir<'tcx>(
                 external_spec: None, // filled in by ast_simplify
             }
         };
-        Ok(bctx.spanned_typed_new(closure_expr.span, &closure_vir_typ, exprx))
+        let expr = bctx.spanned_typed_new(closure_expr.span, &closure_vir_typ, exprx);
+        if bctx.ctxt.cmd_line_args.check_loans
+            && matches!(expr.x, ExprX::NonSpecClosure { proof_fn_modes: None, .. })
+        {
+            let mut moves = Vec::new();
+            'captures: for capture in bctx.ctxt.tcx.closure_captures(*def_id).iter() {
+                use rustc_middle::hir::place::{PlaceBase, ProjectionKind};
+                let PlaceBase::Upvar(upvar) = &capture.place.base else { continue };
+                if !matches!(capture.info.capture_kind, rustc_middle::ty::UpvarCapture::ByValue) {
+                    continue;
+                }
+                let mut ty = capture.place.base_ty;
+                let mut fields = Vec::new();
+                for projection in &capture.place.projections {
+                    let ProjectionKind::Field(field, variant) = projection.kind else {
+                        continue 'captures;
+                    };
+                    fields.push(match ty.kind() {
+                        TyKind::Tuple(_) => positional_field_ident(field.as_usize()),
+                        TyKind::Adt(def, _) if def.is_struct() => {
+                            field_ident_from_rust(def.variant(variant).fields[field].name.as_str())
+                        }
+                        _ => continue 'captures,
+                    });
+                    ty = projection.ty;
+                }
+                if !bctx.is_copy(ty)
+                    && let Node::Pat(Pat { kind: PatKind::Binding(_, id, name, _), .. }) =
+                        bctx.ctxt.tcx.hir_node(upvar.var_path.hir_id)
+                {
+                    moves.push(vir::resolution_inference::CapturedPlace {
+                        local: local_to_var(name, id.local_id),
+                        fields,
+                    });
+                }
+            }
+            if !moves.is_empty() {
+                bctx.erasure_info.borrow_mut().closure_moves.insert(expr.span.id, moves);
+            }
+        }
+        Ok(expr)
     } else {
         panic!("closure_to_vir expects ExprKind::Closure");
     }
@@ -4936,6 +5167,7 @@ pub(crate) fn maybe_do_ptr_cast<'tcx>(
             let autospec_usage =
                 if bctx.in_ghost { AutospecUsage::IfMarked } else { AutospecUsage::Final };
             let call_target_attrs = vir::ast::CallTargetAttrs {
+                array_to_slice_coercion: false,
                 autospec: autospec_usage,
                 const_var: false,
                 assume_external_allowed: false,
@@ -4967,6 +5199,25 @@ pub(crate) fn maybe_do_ptr_cast<'tcx>(
     }
 }
 
+/// Preserve the operation for instrumentation while leaving the normal value
+/// encoding unchanged. Rust inserts the same projection for autoderefs.
+fn value_deref<'tcx>(
+    bctx: &BodyCtxt<'tcx>,
+    span: Span,
+    kind: vir::ast::ValueDeref,
+    target: Ty<'tcx>,
+    place: &Place,
+) -> Result<Place, VirErr> {
+    // vstd ships permission dependencies to instrumented clients even when
+    // the library itself is built with ordinary lifetime checking.
+    let args = &bctx.ctxt.cmd_line_args;
+    if !args.check_loans && args.vstd != crate::config::Vstd::IsVstd {
+        return Ok(place.clone());
+    }
+    let target = bctx.mid_ty_to_vir(span, &target)?;
+    Ok(bctx.spanned_typed_new(span, &place.typ, PlaceX::DerefValue(kind, target, place.clone())))
+}
+
 /// Handle deref for "primitive" deref operations:
 ///   - Box<T> -> T
 ///   - &T -> T
@@ -4983,17 +5234,13 @@ pub(crate) fn deref_primitive<'tcx>(
             // &mut T -> T
             deref_mut(bctx, span, place)
         }
-        TyKind::Ref(_, _, rustc_ast::Mutability::Not) => {
-            // &T -> T
-            // Immutable reference is implicit
-            Ok(place.clone())
+        TyKind::Ref(_, target, rustc_ast::Mutability::Not) => {
+            value_deref(bctx, span, vir::ast::ValueDeref::Shared, *target, place)
         }
         TyKind::Adt(adt_def, args)
             if Some(adt_def.did()) == bctx.ctxt.tcx.lang_items().owned_box() =>
         {
-            // Box<T> -> T
-            // Box is implicit
-            Ok(place.clone())
+            value_deref(bctx, span, vir::ast::ValueDeref::Box, args.type_at(0), place)
         }
         TyKind::RawPtr(..) => {
             unsupported_err!(
@@ -5073,8 +5320,7 @@ pub(crate) fn deref_overloaded<'tcx>(
                 &ref_of_target_typ,
                 PlaceX::Temporary(call_expr.clone()),
             );
-            // Immutable dereference is implicit
-            Ok(temp_place)
+            value_deref(bctx, span, vir::ast::ValueDeref::Shared, target_ty, &temp_place)
         }
         TyKind::Ref(_, _inner_ty, rustc_ast::Mutability::Mut) => {
             let ref_of_target_ty = bctx.ctxt.tcx.mk_ty_from_kind(TyKind::Ref(
@@ -5167,7 +5413,24 @@ pub(crate) fn borrow_mut_vir(
     place: &Place,
     allow_two_phase: AllowTwoPhase,
 ) -> vir::ast::Expr {
-    let place = simplify_place_by_cancelling(place);
+    use vir::resolution_inference::ElidedMutBorrows;
+    let mut elided = ElidedMutBorrows::SamePlace(Vec::new());
+    let place = if bctx.ctxt.cmd_line_args.check_loans {
+        cancel_place_borrows(place, true, &mut |inner, same_place| {
+            let info = bctx.erasure_info.borrow();
+            let earlier = info.elided_mut_borrows.get(&inner.span.id);
+            if !same_place || matches!(earlier, Some(ElidedMutBorrows::NeedsLowering)) {
+                elided = ElidedMutBorrows::NeedsLowering;
+            } else if let ElidedMutBorrows::SamePlace(spans) = &mut elided {
+                if let Some(ElidedMutBorrows::SamePlace(previous)) = earlier {
+                    spans.extend_from_slice(previous);
+                }
+                spans.push(inner.span.clone());
+            }
+        })
+    } else {
+        simplify_place_by_cancelling(place)
+    };
 
     // In general, `&mut *x` does NOT cancel itself out;
     // this is a reborrow which has nontrivial semantics.
@@ -5176,6 +5439,23 @@ pub(crate) fn borrow_mut_vir(
     match &place.x {
         PlaceX::DerefMut(inner_place) => match &inner_place.x {
             PlaceX::Temporary(temp) => {
+                if bctx.ctxt.cmd_line_args.check_loans
+                    && matches!(&temp.x, ExprX::Call { .. } | ExprX::If(..) | ExprX::Block(..))
+                {
+                    // VIR forwards the value of the temporary. On the path that
+                    // produced it, MIR still reborrows the stored reference.
+                    let span = bctx.ctxt.spans.to_air_span(span);
+                    let mut info = bctx.erasure_info.borrow_mut();
+                    let history = info.elided_mut_borrows.entry(temp.span.id)
+                        .or_insert_with(|| ElidedMutBorrows::SamePlace(Vec::new()));
+                    match (history, elided) {
+                        (ElidedMutBorrows::SamePlace(spans), ElidedMutBorrows::SamePlace(inner)) => {
+                            spans.extend(inner);
+                            spans.push(span);
+                        }
+                        (history, _) => *history = ElidedMutBorrows::NeedsLowering,
+                    }
+                }
                 return temp.clone();
             }
             _ => {}
@@ -5194,7 +5474,11 @@ pub(crate) fn borrow_mut_vir(
         AllowTwoPhase::No => ExprX::BorrowMut(place.clone()),
     };
     let typ = Arc::new(TypX::MutRef(place.typ.clone()));
-    bctx.spanned_typed_new(span, &typ, x)
+    let borrow = bctx.spanned_typed_new(span, &typ, x);
+    if !matches!(&elided, ElidedMutBorrows::SamePlace(spans) if spans.is_empty()) {
+        bctx.erasure_info.borrow_mut().elided_mut_borrows.insert(borrow.span.id, elided);
+    }
+    borrow
 }
 
 fn ctor_tail_get_taken_fields<'tcx>(
@@ -5291,23 +5575,32 @@ and call `simplify_place_by_cancelling` on P. But if P is only partially constru
 might be composed with an Index place later, it's not safe to call this yet.
 */
 pub(crate) fn simplify_place_by_cancelling(place: &Place) -> Place {
+    cancel_place_borrows(place, true, &mut |_, _| {})
+}
+
+fn cancel_place_borrows(
+    place: &Place,
+    same_place: bool,
+    removed: &mut impl FnMut(&vir::ast::Expr, bool),
+) -> Place {
     match &place.x {
+        PlaceX::DerefValue(kind, target, p) => {
+            place.new_x(PlaceX::DerefValue(*kind, target.clone(), cancel_place_borrows(p, false, removed)))
+        }
         PlaceX::Field(opr, p) => {
-            let p = simplify_place_by_cancelling(p);
+            let p = cancel_place_borrows(p, false, removed);
             SpannedTyped::new(&place.span, &place.typ, PlaceX::Field(opr.clone(), p))
         }
         PlaceX::ModeUnwrap(p, mwm) => {
-            let p = simplify_place_by_cancelling(p);
+            let p = cancel_place_borrows(p, false, removed);
             SpannedTyped::new(&place.span, &place.typ, PlaceX::ModeUnwrap(p, *mwm))
         }
         PlaceX::DerefMut(p) => {
             match &p.x {
                 PlaceX::Temporary(e) => {
                     match &e.x {
-                        ExprX::BorrowMut(p) => {
-                            return p.clone();
-                        }
-                        ExprX::TwoPhaseBorrowMut(p) => {
+                        ExprX::BorrowMut(p) | ExprX::TwoPhaseBorrowMut(p) => {
+                            removed(e, same_place);
                             return p.clone();
                         }
                         ExprX::ImplicitReborrowOrSpecRead(inner_place, _, _inner_span) => {
@@ -5326,14 +5619,15 @@ pub(crate) fn simplify_place_by_cancelling(place: &Place) -> Place {
                                 &place.typ,
                                 PlaceX::DerefMut(inner_place.clone()),
                             );
-                            return simplify_place_by_cancelling(&p);
+                            removed(e, false);
+                            return cancel_place_borrows(&p, false, removed);
                         }
                         _ => {}
                     }
                 }
                 _ => {}
             }
-            let p = simplify_place_by_cancelling(p);
+            let p = cancel_place_borrows(p, false, removed);
             SpannedTyped::new(&place.span, &place.typ, PlaceX::DerefMut(p))
         }
         PlaceX::Local(..) => place.clone(),
