@@ -65,6 +65,150 @@ pub(super) struct Context<'a> {
 pub struct PointerUses {
     pub seen: HashMap<AstId, Span>,
     pub calls: Vec<(Expr, AstId)>,
+    /// Calls through obligation-free pointers (no dropped bound), with the
+    /// complete recorded coercion set of the callee (requirement 9). A callee
+    /// whose sources cannot all be traced to recorded coercions is not listed
+    /// and keeps its uncovered coverage status.
+    pub plain_calls: Vec<(Expr, Vec<AstId>)>,
+    /// Calls whose callee is a function-pointer local with no traced source,
+    /// such as a parameter (requirement 10). They take the callback interface
+    /// of the pointer type, or stay uncovered.
+    pub opaque_calls: Vec<Expr>,
+    /// Obligation-free coercions whose value leaves the traced local flow:
+    /// every occurrence outside a traced position (passed, returned, stored,
+    /// captured, borrowed, matched on, or copied into a binding that is not
+    /// traced). Code that receives the value sees only the pointer type, so
+    /// the conversion must prove refinement.
+    pub escaping: Vec<AstId>,
+}
+
+/// Mark the positions of a traced function-pointer value: the value itself and
+/// the branches that select it, but not the conditions that choose a branch.
+fn mark_handle(e: &Expr, traced: &mut HashSet<AstId>) {
+    traced.insert(e.span.id);
+    match &e.x {
+        ExprX::EvalAndResolve(inner, _) => mark_handle(inner, traced),
+        ExprX::If(_, thn, Some(els)) => {
+            mark_handle(thn, traced);
+            mark_handle(els, traced);
+        }
+        ExprX::Block(stmts, Some(tail)) if stmts.is_empty() => mark_handle(tail, traced),
+        ExprX::ReadPlace(p, _) => {
+            if let PlaceX::Temporary(t) = &p.x {
+                mark_handle(t, traced);
+            }
+        }
+        ExprX::UnaryOpr(UnaryOpr::ToDyn(..), inner) => mark_handle(inner, traced),
+        _ => {}
+    }
+}
+
+/// A read that copies or moves the value, not a borrow or a spec snapshot.
+fn copies(info: &ResolutionInfo, k: &UnfinalizedReadKind) -> bool {
+    let kind = info.read_kind_finals.get(&k.id).copied().unwrap_or(k.preliminary_kind);
+    matches!(kind, ReadKind::Copy | ReadKind::Move(_))
+}
+
+/// The local a place is rooted at, through any projection.
+fn place_root(p: &Place) -> Option<&VarIdent> {
+    match &p.x {
+        PlaceX::Local(v) => Some(v),
+        PlaceX::Field(_, q)
+        | PlaceX::DerefMut(q)
+        | PlaceX::DerefValue(_, _, q)
+        | PlaceX::ModeUnwrap(q, _)
+        | PlaceX::Index(q, ..)
+        | PlaceX::WithExpr(_, q)
+        | PlaceX::UserDefinedTypInvariantObligation(q, _) => place_root(q),
+        PlaceX::Temporary(_) => None,
+    }
+}
+
+/// The place an expression reads, borrows, matches on or assigns.
+fn expr_place(e: &Expr) -> Option<&Place> {
+    match &e.x {
+        ExprX::ReadPlace(p, _)
+        | ExprX::BorrowMut(p)
+        | ExprX::TwoPhaseBorrowMut(p)
+        | ExprX::BorrowMutTracked(p)
+        | ExprX::ImplicitReborrowOrSpecRead(p, ..)
+        | ExprX::Match(p, ..)
+        | ExprX::MatchGuardFreeze(p, _)
+        | ExprX::Assign { place: p, .. } => Some(p),
+        _ => None,
+    }
+}
+
+/// Every occurrence of a local in a body that is not a `Var` node: the places
+/// of expressions and of declaration initializers, with the span of the node
+/// that holds the place and, for an initializer, its declaration.
+fn local_occurrences(body: &Expr, f: &mut dyn FnMut(&VarIdent, &Span, Option<&StmtX>)) {
+    expr_visitor_walk(body, &mut |e| {
+        match &e.x {
+            ExprX::Var(v) | ExprX::VarAt(v, _) => f(v, &e.span, None),
+            _ => {
+                if let Some(v) = expr_place(e).and_then(place_root) {
+                    f(v, &e.span, None);
+                }
+            }
+        }
+        if let ExprX::Block(stmts, _) = &e.x {
+            for st in stmts.iter() {
+                if let StmtX::Decl { init: Some(init), .. } = &st.x
+                    && let Some(v) = place_root(init)
+                {
+                    f(v, &st.span, Some(&st.x));
+                }
+            }
+        }
+        VisitorControlFlow::Recurse
+    });
+}
+
+/// A declaration `let h = g;` that binds an immutable local by value from the
+/// local `g` itself: the only initializer that copies a traced pointer
+/// without letting it leave the traced flow.
+fn copy_decl(st: &StmtX, defines: impl Fn(&VarIdent) -> bool) -> bool {
+    matches!(st, StmtX::Decl { pattern, init: Some(init), els: None, .. }
+        if matches!(&init.x, PlaceX::Local(_))
+            && matches!(&pattern.x, PatternX::Var(b)
+                if b.user_mut != Some(true) && matches!(b.by_ref, ByRef::No) && defines(&b.name)))
+}
+
+/// The complete set of recorded obligation-free coercions an initializer can
+/// evaluate to: a coerced function item, a copy of an already traced local, or
+/// a conditional whose branches are themselves traced (a join). Any other
+/// shape returns None: the target set would not be complete.
+fn plain_sources(
+    e: &Expr,
+    info: &ResolutionInfo,
+    plain: &HashMap<VarIdent, Vec<AstId>>,
+) -> Option<Vec<AstId>> {
+    let e = strip_resolve(e);
+    match &e.x {
+        ExprX::If(_, thn, Some(els)) => {
+            let mut ids = plain_sources(thn, info, plain)?;
+            for id in plain_sources(els, info, plain)? {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            Some(ids)
+        }
+        ExprX::Block(stmts, Some(tail)) if stmts.is_empty() => plain_sources(tail, info, plain),
+        // A shared borrow `&g` is not a copy: the pointer stays reachable
+        // through the reference (review 2026-12-20, finding 1).
+        ExprX::ReadPlace(p, k) if copies(info, k) => match &p.x {
+            PlaceX::Local(v) => plain.get(v).cloned(),
+            _ => None,
+        },
+        ExprX::ReadPlace(..) => None,
+        _ => coerced_fn_item(e)
+            .filter(|(_, c)| {
+                info.pointer_coercions.get(&c.span.id).is_some_and(|pc| pc.dropped.is_empty())
+            })
+            .map(|(_, c)| vec![c.span.id]),
+    }
 }
 
 /// Rules FP5 and FP8, checked with and without `--check-loans`: every recorded
@@ -72,11 +216,24 @@ pub struct PointerUses {
 /// local. These are exactly the calls that checker A lowers as direct calls of the
 /// target for borrow checking (`fn_pointer_source` in rust_verify).
 pub fn check_uses(body: &Expr, info: &ResolutionInfo, fn_span: &Span) -> Result<PointerUses, VirErr> {
-    // Requirement 24: a body without a recorded coercion has nothing to find;
-    // return without walking it.
-    if info.pointer_coercions.is_empty() {
-        return Ok(PointerUses { seen: HashMap::new(), calls: vec![] });
+    uses(body, info, fn_span, false)
+}
+
+/// A function-pointer parameter: calls through it have no traced target.
+fn is_handle(t: &Typ) -> bool {
+    matches!(&**t, TypX::Decorate(TypDecoration::Ref, _, d)
+        if matches!(&**d, TypX::Dyn(path, ..) if *path == crate::ast::ClosureKind::Fn.trait_path()))
+}
+
+fn uses(body: &Expr, info: &ResolutionInfo, fn_span: &Span, handles: bool) -> Result<PointerUses, VirErr> {
+    // Requirement 24: a body without a recorded coercion and without a
+    // function-pointer parameter has nothing to find; return without walking it.
+    if info.pointer_coercions.is_empty() && !handles {
+        return Ok(PointerUses {
+            seen: HashMap::new(), calls: vec![], plain_calls: vec![], opaque_calls: vec![], escaping: vec![],
+        });
     }
+    let obligation = |id: &AstId| !info.pointer_coercions[id].dropped.is_empty();
     // FP8 and the AstId question of task 1: every table entry must be found.
     let mut seen: HashMap<AstId, Span> = HashMap::new();
     expr_visitor_walk(body, &mut |e| {
@@ -87,14 +244,22 @@ pub fn check_uses(body: &Expr, info: &ResolutionInfo, fn_span: &Span) -> Result<
         }
         VisitorControlFlow::Recurse
     });
-    if seen.len() != info.pointer_coercions.len() {
+    // An obligation-free entry that is not found only leaves its calls
+    // uncovered; an obligation entry that is not found would be unchecked.
+    if seen.keys().filter(|id| obligation(id)).count()
+        != info.pointer_coercions.values().filter(|c| !c.dropped.is_empty()).count()
+    {
         return Err(error(fn_span, "internal error: a function-pointer coercion that drops an implied bound was not found in the checked body"));
     }
-    // FP5: pointer locals are only called or copied to a local.
+    // FP5: pointer locals with a pending obligation are only called or copied
+    // to a local. Obligation-free pointer locals (`plain`) carry no residual
+    // and may flow freely; they are traced only to supply the complete target
+    // set at their calls (requirement 9).
     let mut pointers: HashMap<VarIdent, AstId> = HashMap::new();
+    let mut plain: HashMap<VarIdent, Vec<AstId>> = HashMap::new();
     let mut allowed: HashSet<AstId> = HashSet::new();
     loop {
-        let before = pointers.len();
+        let before = pointers.len() + plain.len();
         expr_visitor_walk(body, &mut |e| {
             if let ExprX::Block(stmts, _) = &e.x {
                 for s in stmts.iter() {
@@ -105,7 +270,7 @@ pub fn check_uses(body: &Expr, info: &ResolutionInfo, fn_span: &Span) -> Result<
                     }
                     let source = match &init.x {
                         PlaceX::Temporary(i) => coerced_fn_item(i)
-                            .filter(|(_, c)| info.pointer_coercions.contains_key(&c.span.id))
+                            .filter(|(_, c)| info.pointer_coercions.get(&c.span.id).is_some_and(|pc| !pc.dropped.is_empty()))
                             .map(|(_, c)| (c.span.id, Some(i.span.id))),
                         PlaceX::Local(v) => pointers.get(v).map(|id| (*id, None)),
                         _ => None,
@@ -116,16 +281,28 @@ pub fn check_uses(body: &Expr, info: &ResolutionInfo, fn_span: &Span) -> Result<
                         if let PlaceX::Temporary(i) = &init.x {
                             expr_visitor_walk(i, &mut |e| { allowed.insert(e.span.id); VisitorControlFlow::Recurse });
                         }
+                    } else if !plain.contains_key(&b.name) {
+                        let ids = match &init.x {
+                            PlaceX::Temporary(i) => plain_sources(i, info, &plain),
+                            PlaceX::Local(v) => plain.get(v).cloned(),
+                            _ => None,
+                        };
+                        if let Some(ids) = ids {
+                            plain.insert(b.name.clone(), ids);
+                        }
                     }
                 }
             }
             VisitorControlFlow::Recurse
         });
-        if pointers.len() == before {
+        if pointers.len() + plain.len() == before {
             break;
         }
     }
     let mut calls: Vec<(Expr, AstId)> = vec![];
+    let mut plain_calls: Vec<(Expr, Vec<AstId>)> = vec![];
+    let mut opaque_calls: Vec<Expr> = vec![];
+    let mut inline_callees: Vec<Expr> = vec![];
     expr_visitor_walk(body, &mut |e| {
         if let Some((callee, _)) = pointer_callee(e) {
             let id = match &callee.x {
@@ -135,13 +312,97 @@ pub fn check_uses(body: &Expr, info: &ResolutionInfo, fn_span: &Span) -> Result<
                 },
                 _ => None,
             }
-            .or_else(|| coerced_fn_item(callee).map(|(_, c)| c.span.id).filter(|id| seen.contains_key(id)));
+            .or_else(|| coerced_fn_item(callee).map(|(_, c)| c.span.id)
+                .filter(|id| seen.contains_key(id) && obligation(id)));
             if let Some(id) = id {
                 expr_visitor_walk(callee, &mut |c| { allowed.insert(c.span.id); VisitorControlFlow::Recurse });
                 calls.push((e.clone(), id));
+            } else {
+                // Only a callee that is an immutable local is traced. Lowering
+                // removes the callee from the call and restores it after the
+                // arguments without instrumentation, so an inline callee (a
+                // conditional whose condition reads a reference, for example)
+                // would run unchecked and out of evaluation order (review
+                // 2026-12-19, finding F1). Such a call keeps its uncovered status.
+                let ids = match &callee.x {
+                    ExprX::ReadPlace(p, _) if matches!(&p.x, PlaceX::Local(_)) => {
+                        let PlaceX::Local(v) = &p.x else { unreachable!() };
+                        plain.get(v).cloned()
+                    }
+                    _ => {
+                        inline_callees.push(callee.clone());
+                        None
+                    }
+                };
+                if let Some(ids) = ids {
+                    plain_calls.push((e.clone(), ids));
+                } else if let ExprX::ReadPlace(p, _) = &callee.x
+                    && let PlaceX::Local(v) = &p.x
+                    && !pointers.contains_key(v)
+                {
+                    opaque_calls.push(e.clone());
+                }
             }
         }
         VisitorControlFlow::Recurse
+    });
+    let mut traced: HashSet<AstId> = HashSet::new();
+    for (call, _) in &plain_calls {
+        if let Some((callee, _)) = pointer_callee(call) {
+            mark_handle(callee, &mut traced);
+        }
+    }
+    // A coercion in an inline callee is consumed by its uncovered call; it
+    // does not reach code that sees only the pointer type.
+    for callee in &inline_callees {
+        mark_handle(callee, &mut traced);
+    }
+    expr_visitor_walk(body, &mut |e| {
+        if let ExprX::Block(stmts, _) = &e.x {
+            for st in stmts.iter() {
+                if let StmtX::Decl { pattern, init: Some(init), .. } = &st.x
+                    && let PatternX::Var(b) = &pattern.x
+                    && plain.contains_key(&b.name)
+                    && let PlaceX::Temporary(i) = &init.x
+                {
+                    mark_handle(i, &mut traced);
+                }
+            }
+        }
+        VisitorControlFlow::Recurse
+    });
+    // Every occurrence of a traced local, and every coercion, that is not a
+    // traced position (a plain callee, the initializer of a plain local, or
+    // `let h = g;` into a plain local) lets the value leave the traced flow.
+    // Escapes are the complement of the traced positions, not a list of
+    // escaping forms: a borrow `&g`, a `match g`, `let mut h = g` or a spec
+    // read all count (review 2026-12-20, finding 1).
+    let mut escaping: Vec<AstId> = vec![];
+    let escape_ids = |ids: &[AstId], escaping: &mut Vec<AstId>| {
+        for id in ids {
+            if !escaping.contains(id) {
+                escaping.push(*id);
+            }
+        }
+    };
+    expr_visitor_walk(body, &mut |e| {
+        if !traced.contains(&e.span.id)
+            && let ExprX::UnaryOpr(UnaryOpr::ToDyn(..), _) = &e.x
+            && info.pointer_coercions.get(&e.span.id).is_some_and(|c| c.dropped.is_empty())
+        {
+            escape_ids(&[e.span.id], &mut escaping);
+        }
+        VisitorControlFlow::Recurse
+    });
+    local_occurrences(body, &mut |v, span, decl| {
+        let Some(ids) = plain.get(v) else { return };
+        let traced_here = match decl {
+            Some(st) => copy_decl(st, |b| plain.contains_key(b)),
+            None => traced.contains(&span.id),
+        };
+        if !traced_here {
+            escape_ids(ids, &mut escaping);
+        }
     });
     // Requirement 15: every call the loan pass accepts here was lowered by
     // checker A as a direct call of the known target (`fn_pointer_source` in
@@ -159,28 +420,40 @@ pub fn check_uses(body: &Expr, info: &ResolutionInfo, fn_span: &Span) -> Result<
         if allowed.contains(&e.span.id) {
             return VisitorControlFlow::Recurse;
         }
-        let id = match &e.x {
-            ExprX::ReadPlace(p, _) | ExprX::BorrowMut(p) | ExprX::TwoPhaseBorrowMut(p) => match &p.x {
-                PlaceX::Local(v) => pointers.get(v).copied(),
-                _ => None,
-            },
-            ExprX::Var(v) | ExprX::VarAt(v, _) => pointers.get(v).copied(),
-            ExprX::UnaryOpr(UnaryOpr::ToDyn(..), _) if seen.contains_key(&e.span.id) => Some(e.span.id),
-            _ => None,
-        };
-        if let Some(id) = id {
-            escape = Some((e.span.clone(), id));
+        if let ExprX::UnaryOpr(UnaryOpr::ToDyn(..), _) = &e.x
+            && seen.contains_key(&e.span.id)
+            && obligation(&e.span.id)
+        {
+            escape = Some((e.span.clone(), e.span.id));
             return VisitorControlFlow::Stop(());
         }
         VisitorControlFlow::Recurse
     });
+    // A local carrying an obligation may only be called or copied by
+    // `let h = g;` into another such local; any other occurrence, including
+    // a declaration such as `let mut h = g;`, lets it reach an unchecked call.
+    if escape.is_none() {
+        local_occurrences(body, &mut |v, span, decl| {
+            if escape.is_some() {
+                return;
+            }
+            let Some(id) = pointers.get(v).copied() else { return };
+            let allowed_here = match decl {
+                Some(st) => copy_decl(st, |b| pointers.get(b) == Some(&id)),
+                None => allowed.contains(&span.id),
+            };
+            if !allowed_here {
+                escape = Some((span.clone(), id));
+            }
+        });
+    }
     if let Some((span, id)) = escape {
         return Err(error(&seen[&id], format!(
             "the function pointer from this coercion carries the side condition `{}` (rust#25860), which is checked only where the pointer is called; it may only be called or copied to an immutable local binding",
             info.pointer_coercions[&id].conditions.join("`, `")))
             .secondary_label(&span, "used here"));
     }
-    Ok(PointerUses { seen, calls })
+    Ok(PointerUses { seen, calls, plain_calls, opaque_calls, escaping })
 }
 
 /// The result of checker B's pass over one body.
@@ -193,6 +466,15 @@ pub(super) struct Checked {
     /// The subset of `physical` that are calls through a pointer; they are lowered
     /// to a call with the effect of `Model::pointer_call_effect`.
     pub lowered: HashSet<AstId>,
+    /// Calls through obligation-free pointers: call id to the complete target
+    /// set. Lowered to a fresh name aliased to those targets, whose effects
+    /// are the targets' own proved effects (requirement 9); nothing is
+    /// synthesized, and an unproved target leaves the call uncovered.
+    pub plain: HashMap<AstId, Vec<Fun>>,
+    /// Calls through a pointer of unknown targets (`PointerUses::opaque_calls`).
+    pub opaque: HashSet<AstId>,
+    /// Escaping obligation-free coercions: coercion id, target and span.
+    pub escaping: Vec<(AstId, Fun, Span, Typ)>,
 }
 
 /// Checker B at the coercions and calls of one body: the provenance edge "the
@@ -204,10 +486,15 @@ pub(super) fn check(cx: &Context, f: &Function, body: &Expr, info: &ResolutionIn
     // Requirement 24: without a recorded coercion in this body and without any
     // imported contract carrying a pointer obligation, there is nothing to
     // check; return without walking the body.
-    if info.pointer_coercions.is_empty() && !cx.obligations {
-        return Ok(Checked { edges: HashMap::new(), physical: vec![], lowered: HashSet::new() });
+    let handles = f.x.params.iter().any(|p| is_handle(&p.x.typ));
+    if info.pointer_coercions.is_empty() && !cx.obligations && !handles {
+        return Ok(Checked {
+            edges: HashMap::new(), physical: vec![], lowered: HashSet::new(),
+            plain: HashMap::new(), opaque: HashSet::new(), escaping: vec![],
+        });
     }
-    let PointerUses { seen, calls } = check_uses(body, info, &f.span)?;
+    let PointerUses { seen, calls, plain_calls, opaque_calls, escaping } = uses(body, info, &f.span, handles)?;
+
     // Requirement 8: the origin of a call's result comes from the target's
     // proved contract (derived from its body by `returned_dependency::record`,
     // or author-written and verified), never from the mapped lifetime
@@ -218,6 +505,12 @@ pub(super) fn check(cx: &Context, f: &Function, body: &Expr, info: &ResolutionIn
     let mut origins: HashMap<AstId, LoanDependency> = HashMap::new();
     for (id, span) in &seen {
         let entry = &info.pointer_coercions[id];
+        if entry.dropped.is_empty() {
+            // An obligation-free coercion needs no proved return origin here;
+            // its calls take the target's whole proved effect in the physical
+            // layer, or stay uncovered.
+            continue;
+        }
         if entry.edges.len() > 1 {
             return Err(error(span, format!(
                 "loan check: the side conditions `{}` of this coercion make the result derive from {} arguments; the loan monitor tracks a result that derives from one argument",
@@ -323,7 +616,34 @@ pub(super) fn check(cx: &Context, f: &Function, body: &Expr, info: &ResolutionIn
         }
         VisitorControlFlow::Recurse
     });
-    let mut checked = Checked { edges, physical: vec![], lowered: HashSet::new() };
+    let mut plain: HashMap<AstId, Vec<Fun>> = HashMap::new();
+    for (call, ids) in &plain_calls {
+        let mut targets: Vec<Fun> = vec![];
+        for id in ids {
+            let t = info.pointer_coercions[id].target.clone();
+            if !targets.contains(&t) {
+                targets.push(t);
+            }
+        }
+        plain.insert(call.span.id, targets);
+    }
+    let opaque = opaque_calls.iter().map(|c| c.span.id).collect();
+    let mut escaping_targets = vec![];
+    for id in escaping {
+        let mut coercion = None;
+        expr_visitor_walk(body, &mut |e| {
+            if e.span.id == id && coercion.is_none() {
+                coercion = Some(e.clone());
+            }
+            VisitorControlFlow::Recurse
+        });
+        if let Some(c) = coercion {
+            escaping_targets.push((id, info.pointer_coercions[&id].target.clone(), c.span.clone(), c.typ.clone()));
+        }
+    }
+    let mut checked = Checked {
+        edges, physical: vec![], lowered: HashSet::new(), plain, opaque, escaping: escaping_targets,
+    };
     if local.is_empty() {
         return Ok(checked);
     }
@@ -425,15 +745,51 @@ fn use_of_freed(cx: &Context, body: &Expr, forwarded: &HashSet<AstId>) -> Result
 pub(super) struct Lowering {
     originals: HashMap<Fun, (Expr, Expr)>,
     pub effects: Vec<(Fun, ScalarLoanEffect)>,
+    /// Obligation-free pointer calls, rewritten to a fresh name aliased to the
+    /// complete target set. The alias carries no effect of its own: the
+    /// physical layer resolves it to the targets' proved effects, so an
+    /// unproved target leaves the call uncovered instead of receiving a
+    /// synthesized identity (requirement 9).
+    pub aliases: Vec<(Fun, Vec<Fun>)>,
+    /// Calls through a pointer of unknown targets, rewritten to a fresh name
+    /// that the physical layer gives the pointer type's callback interface.
+    pub interfaces: Vec<(Fun, usize)>,
+}
+
+/// Each packed operand is a reborrow `&*e` of the argument `e`; the physical
+/// layer applies effects to `e` itself.
+fn unwrap_operand(f: Expr) -> Expr {
+    match &f.x {
+        ExprX::ReadPlace(p, _) if let PlaceX::DerefValue(ValueDeref::Shared, _, q) = &p.x
+            && let PlaceX::Temporary(inner) = &q.x
+            && crate::ast_util::types_equal(&inner.typ, &q.typ) => inner.clone(),
+        _ => f,
+    }
+}
+
+/// The positional fields of the packed operand tuple, in order.
+fn tuple_fields(packed: &Expr) -> Option<Vec<Expr>> {
+    let ExprX::Ctor(_, _, binders, None) = &strip_resolve(packed).x else { return None };
+    let fields: Vec<Expr> = (0..binders.len()).map(|i| {
+        let field = crate::def::positional_field_ident(i);
+        binders.iter().find(|b| b.name == field).map(|b| b.a.clone())
+    }).collect::<Option<_>>().unwrap_or_default();
+    (fields.len() == binders.len()).then_some(fields)
 }
 
 impl Lowering {
-    pub(super) fn new() -> Self { Lowering { originals: HashMap::new(), effects: vec![] } }
+    pub(super) fn new() -> Self {
+        Lowering { originals: HashMap::new(), effects: vec![], aliases: vec![], interfaces: vec![] }
+    }
 
     pub(super) fn lower(&mut self, body: &Expr, checked: &Checked, model: &super::physical::Model) -> Result<Expr, VirErr> {
         let mut found: Vec<(AstId, Expr)> = vec![];
+        let mut found_plain: Vec<(AstId, Expr)> = vec![];
+        let mut found_opaque: Vec<(AstId, Expr)> = vec![];
         expr_visitor_walk(body, &mut |e| {
             if checked.lowered.contains(&e.span.id) { found.push((e.span.id, e.clone())); }
+            else if checked.plain.contains_key(&e.span.id) { found_plain.push((e.span.id, e.clone())); }
+            else if checked.opaque.contains(&e.span.id) { found_opaque.push((e.span.id, e.clone())); }
             VisitorControlFlow::Recurse
         });
         // Requirement 19, fail closed per call: a call that reached the physical
@@ -486,6 +842,30 @@ impl Lowering {
             let name = Arc::new(FunX { path: crate::def::nonstatic_call_path(false).push_segment(segment) });
             self.originals.insert(name.clone(), (call.clone(), packed.clone()));
             self.effects.push((name.clone(), effect));
+            names.insert(id, (name, fields));
+        }
+        // Obligation-free pointer calls: rewrite to an alias of the complete
+        // target set. An unsupported shape is skipped, not an error; without
+        // a pending obligation the call keeps its uncovered coverage status.
+        for (id, call) in found_plain {
+            let Some((_, packed)) = pointer_callee(&call) else { continue };
+            let Some(fields) = tuple_fields(packed) else { continue };
+            let fields: Vec<Expr> = fields.into_iter().map(unwrap_operand).collect();
+            let segment = crate::ast::Segment::V(Arc::new(format!("loan_pointer_call%{}", self.originals.len())), 0);
+            let name = Arc::new(FunX { path: crate::def::nonstatic_call_path(false).push_segment(segment) });
+            self.originals.insert(name.clone(), (call.clone(), packed.clone()));
+            self.aliases.push((name.clone(), checked.plain[&id].clone()));
+            names.insert(id, (name, fields));
+        }
+        for (id, call) in found_opaque {
+            let Some((callee, packed)) = pointer_callee(&call) else { continue };
+            let Some(width) = model.handle_interface(&callee.typ) else { continue };
+            let Some(fields) = tuple_fields(packed) else { continue };
+            let fields: Vec<Expr> = fields.into_iter().map(unwrap_operand).collect();
+            let segment = crate::ast::Segment::V(Arc::new(format!("loan_pointer_call%{}", self.originals.len())), 0);
+            let name = Arc::new(FunX { path: crate::def::nonstatic_call_path(false).push_segment(segment) });
+            self.originals.insert(name.clone(), (call.clone(), packed.clone()));
+            self.interfaces.push((name.clone(), width));
             names.insert(id, (name, fields));
         }
         if names.is_empty() { return Ok(body.clone()); }

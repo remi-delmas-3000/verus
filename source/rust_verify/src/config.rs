@@ -201,6 +201,7 @@ pub struct ArgsX {
     pub no_verify: bool,
     pub build_sst: bool,
     pub check_loans: bool,
+    pub loan_pointer_control: bool,
     pub no_lifetime: bool,
     pub no_trait_conflicts: bool,
     pub no_erasure_check: bool,
@@ -253,6 +254,7 @@ impl ArgsX {
             no_verify: Default::default(),
             build_sst: Default::default(),
             check_loans: false,
+            loan_pointer_control: false,
             no_lifetime: Default::default(),
             no_trait_conflicts: Default::default(),
             no_erasure_check: Default::default(),
@@ -380,6 +382,11 @@ pub struct VerusCli {
     /// Insert experimental VIR loan-checking obligations (partial coverage)
     #[arg(long)]
     pub check_loans: bool,
+
+    /// With --check-loans, omit the assumed pointer-call outcome so the loan
+    /// obligation that depends on it fails (ablation control; requirement 16)
+    #[arg(long)]
+    pub loan_pointer_control: bool,
 
     /// Do not run lifetime checking on proofs
     #[arg(long)]
@@ -796,6 +803,7 @@ pub fn parse_args_with_imports(
         no_verify: cli.no_verify,
         build_sst: cli.build_sst,
         check_loans: cli.check_loans,
+        loan_pointer_control: cli.loan_pointer_control,
         no_lifetime: cli.no_lifetime,
         no_trait_conflicts: cli.no_trait_conflicts,
         no_erasure_check: cli.no_erasure_check,

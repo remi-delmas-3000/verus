@@ -518,6 +518,54 @@ pub open spec fn shared_static_exit(m: Mon, parent: Ptr, name: Loan, root: Loan,
     shared_static_result(m, parent, name, root, width, first, second, result).0
 }
 
+/// The callback interface derived from the pointer type
+/// `for<'a> fn(&'a T) -> &'a T`, for a frozen plain pointee of `width` bytes.
+/// It admits a provider that returns its argument and a provider that returns
+/// an immutable static of the pointee's width. The caller names both
+/// outcomes' loans. Compiler-allocated names have `j != 2`; static roots have
+/// `j == 2`.
+pub open spec fn shared_callback_entry(m: Mon, parent: Ptr, arg: Loan, width: int,
+                                       first: Loan, second: Loan, result: Loan) -> bool {
+    &&& shared_return_entry(m, parent, arg, width, result)
+    &&& fresh_ok(m, first) && fresh_ok(m, second)
+    &&& arg != first && arg != second && first != second && first != result && second != result
+    &&& arg.j != 2 && first.j != 2 && second.j != 2 && result.j != 2
+}
+
+/// The outcome of a call through such a pointer, selected by `returned` (a
+/// provider that returns its argument) or else by `root`, the root of an
+/// immutable static of the pointee's width that the provider returns. A
+/// caller assumes the choice for fresh `returned` and `root` and continues
+/// with the selected (monitor, result tag) pair: the outcome existential in
+/// skolemized form. On the `apply` query, a disjunction of the two outcomes
+/// inside one spec function cost 4.6 times the solver resources of this form
+/// (125M against 27M rlimit, evidence/tbmon/runs/2026-12-19-apply-demo/debug/harness).
+pub open spec fn shared_callback_choice(m: Mon, root: Loan, width: int, returned: bool) -> bool {
+    returned || (static_world(m, root, width) && root.j == 2)
+}
+
+pub open spec fn shared_callback_result(m: Mon, parent: Ptr, arg: Loan, width: int,
+                                        first: Loan, second: Loan, result: Loan,
+                                        returned: bool, root: Loan) -> (Mon, Ptr) {
+    if returned {
+        (shared_return_exit(m, parent, arg, result), shared_return_tag(m, parent, arg, result))
+    } else {
+        shared_static_result(m, parent, arg, root, width, first, second, result)
+    }
+}
+
+pub open spec fn shared_callback_tag(m: Mon, parent: Ptr, arg: Loan, width: int,
+                                     first: Loan, second: Loan, result: Loan,
+                                     returned: bool, root: Loan) -> Ptr {
+    shared_callback_result(m, parent, arg, width, first, second, result, returned, root).1
+}
+
+pub open spec fn shared_callback_exit(m: Mon, parent: Ptr, arg: Loan, width: int,
+                                      first: Loan, second: Loan, result: Loan,
+                                      returned: bool, root: Loan) -> Mon {
+    shared_callback_result(m, parent, arg, width, first, second, result, returned, root).0
+}
+
 pub open spec fn shared_field_entry(m: Mon, parent: Ptr, arg: Loan, size: int, field: Loan,
                                     result: Loan, offset: int, width: int) -> bool {
     &&& shared_return_entry(m, parent, arg, size, result)

@@ -2058,6 +2058,59 @@ fn fn_pointer_coercion_to_vir<'tcx>(
                 edges: mapped.edges,
             },
         );
+    } else if bctx.ctxt.cmd_line_args.check_loans
+        && matches!(callable_ty.kind(), TyKind::Closure(..))
+        && let [input] = sig.inputs()
+        && let (TyKind::Ref(_, a, rustc_middle::ty::Mutability::Not), TyKind::Ref(_, b, rustc_middle::ty::Mutability::Not)) =
+            (input.kind(), sig.output().kind())
+        && a == b
+    {
+        // A closure has no recorded target and no conversion proof, so it
+        // cannot join the target set of a pointer type with a callback
+        // interface (`for<'a> fn(&'a T) -> &'a T`).
+        return err_span(
+            expr.span,
+            "loan check: a closure coerced to a function pointer of type `fn(&T) -> &T` has no conversion proof for the pointer's callback interface; this conversion is not supported",
+        );
+    } else if bctx.ctxt.cmd_line_args.check_loans
+        && let TyKind::FnDef(id, target_args) = callable_ty.kind()
+        && (tcx.trait_of_assoc(*id).is_some()
+            || target_args.skip_binder().iter().any(|a| a.as_region().is_none()))
+    {
+        // The recorded target is the item's path. For a trait method that
+        // path names the declaration, not the impl that runs, and for a
+        // generic item it omits the instantiation (review 2026-12-19,
+        // finding F2), so neither is recorded. Calls through such a pointer
+        // stay uncovered, except at a pointer type with a callback interface,
+        // whose callers assume the interface: there the conversion would
+        // have no refinement proof, so it is rejected.
+        if let [input] = sig.inputs()
+            && let (TyKind::Ref(_, a, rustc_middle::ty::Mutability::Not), TyKind::Ref(_, b, rustc_middle::ty::Mutability::Not)) =
+                (input.kind(), sig.output().kind())
+            && a == b
+        {
+            return err_span(
+                expr.span,
+                "loan check: a trait method or generic function coerced to a function pointer of type `fn(&T) -> &T` has no recorded target for the pointer's callback interface; this conversion is not supported",
+            );
+        }
+    } else if bctx.ctxt.cmd_line_args.check_loans
+        && let TyKind::FnDef(id, _) = callable_ty.kind()
+    {
+        // A coercion that drops no implied bound carries no residual. Record
+        // the target anyway so checker B can apply the target's proved loan
+        // contract at calls through this pointer (requirement 9); empty
+        // `dropped` marks the entry as obligation-free.
+        let target = Arc::new(vir::ast::FunX { path: bctx.ctxt.def_id_to_vir_path(*id) });
+        bctx.erasure_info.borrow_mut().pointer_coercions.insert(
+            e.span.id,
+            vir::resolution_inference::PointerCoercion {
+                target,
+                dropped: vec![],
+                conditions: vec![],
+                edges: vec![],
+            },
+        );
     }
     Ok(ExprOrPlace::Expr(e))
 }

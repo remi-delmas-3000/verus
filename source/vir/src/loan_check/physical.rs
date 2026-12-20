@@ -16,6 +16,19 @@ pub(super) use shared_group::signature as shared_group_signature;
 mod shared_return;
 mod stored;
 
+/// A function-handle value that designates no storage: a named item, a copy
+/// of such a binding, or a conditional or empty block over such values.
+fn handle_shape(e: &Expr, handles: &std::collections::BTreeSet<VarIdent>) -> bool {
+    match &e.x {
+        ExprX::UnaryOpr(UnaryOpr::ToDyn(..), inner) => matches!(&inner.x, ExprX::ExecFnByName(_)),
+        ExprX::ReadPlace(p, _) => matches!(&p.x, PlaceX::Local(v) if handles.contains(v))
+            || matches!(&p.x, PlaceX::Temporary(t) if handle_shape(t, handles)),
+        ExprX::Block(stmts, Some(tail)) => stmts.is_empty() && handle_shape(tail, handles),
+        ExprX::If(_, y, Some(n)) => handle_shape(y, handles) && handle_shape(n, handles),
+        _ => false,
+    }
+}
+
 fn is_function_handle(t: &Typ) -> bool {
     matches!(&**t, TypX::Decorate(TypDecoration::Ref, _, d)
         if matches!(&**d, TypX::Dyn(path, ..) if *path == crate::ast::ClosureKind::Fn.trait_path()))
@@ -25,6 +38,20 @@ pub(super) struct Model {
     pub(super) spatial_posts: HashMap<Fun, public_spans::Contract>,
     operations: HashMap<String, (Fun, Typ)>,
     pub(super) effects: HashMap<Fun, ScalarLoanEffect>,
+    /// A lowered obligation-free pointer call to its complete target set; the
+    /// call's effects are the targets' own proved effects (requirement 9).
+    pub(super) effect_aliases: HashMap<Fun, Vec<Fun>>,
+    /// The removed-guarantee control (requirement 16): keep every obligation of
+    /// a lowered pointer call and its monitor outcome, but assume nothing about
+    /// the tag of the returned reference, so a use of the result that needs the
+    /// callback's loan guarantee must fail.
+    pub(super) control: bool,
+    /// Lowered calls through a pointer whose targets are not traced in this
+    /// body. Each takes the callback interface derived from the pointer type
+    /// (`shared_callback_entry`, `shared_callback_choice` and
+    /// `shared_callback_result`); every
+    /// conversion that lets a value reach such a call proves refinement.
+    pub(super) interface_calls: HashMap<Fun, usize>,
     scalar_functions: HashSet<Fun>,
     pub(super) preserving: HashSet<Fun>,
     value_functions: HashSet<Fun>,
@@ -193,6 +220,9 @@ impl Model {
             stored_records,
             operations,
             effects,
+            effect_aliases: HashMap::new(),
+            interface_calls: HashMap::new(),
+            control: false,
             scalar_functions: HashSet::new(),
             preserving: krate.functions.iter().filter(|f| value_signature(f)
                 && f.x.attrs.loan_signature.as_ref().is_some_and(|s|
@@ -216,6 +246,115 @@ impl Model {
                 && self.unpadded.contains(dt) && self.layouts[dt].is_copy,
             TypX::Primitive(Primitive::Array, args) => matches!(args.as_slice(), [elem, _] if self.copy_record(elem)),
             _ => false,
+        }
+    }
+
+    /// The pointee width of the callback interface of a pointer with the one
+    /// parameter type `param` and the result type `result`: both are shared
+    /// references to the same frozen plain value (`for<'a> fn(&'a T) -> &'a T`
+    /// after region erasure). Other pointer types have no interface.
+    pub(super) fn pointer_interface(&self, param: &Typ, result: &Typ) -> Option<usize> {
+        let (TypX::Decorate(TypDecoration::Ref, _, a), TypX::Decorate(TypDecoration::Ref, _, b)) =
+            (&**param, &**result) else { return None };
+        if !crate::ast_util::types_equal(a, b) || !self.plain_value(a) {
+            return None;
+        }
+        self.width(a).filter(|w| *w > 0)
+    }
+
+    /// The interface width of a function-pointer handle type
+    /// (`&dyn Fn<(A,), Output = R>` in VIR), per `pointer_interface`.
+    pub(super) fn handle_interface(&self, handle: &Typ) -> Option<usize> {
+        let TypX::Decorate(TypDecoration::Ref, _, d) = &**handle else { return None };
+        let TypX::Dyn(path, args, _, bindings) = &**d else { return None };
+        if *path != crate::ast::ClosureKind::Fn.trait_path() {
+            return None;
+        }
+        let Some(TypX::Datatype(Dt::Tuple(1), params, _)) = args.first().map(|t| &**t) else { return None };
+        let (_, ret) = bindings.iter().find(|(n, _)| n.as_str() == "Output")?;
+        self.pointer_interface(&params[0], ret)
+    }
+
+    /// The refinement obligation of a conversion of a target with the proved
+    /// effect `effect` to a pointer type with the callback interface of
+    /// `width` bytes (requirement 6): for every incoming monitor, argument tag
+    /// and name, the interface entry implies the target's entry, and the
+    /// target's outcome satisfies the interface outcome. A static target also
+    /// assumes `static_world` for its own static: immutable statics are
+    /// initialized before any call and are never written or protected (a
+    /// trusted semantic fact, the same one that frames model by allocating
+    /// their statics at entry). None when the effect is not a shared return of
+    /// the one argument at this width.
+    pub(super) fn interface_refinement(
+        &self, s: &Span, effect: &ScalarLoanEffect, width: usize,
+    ) -> Option<(Vec<Stmt>, Expr)> {
+        let mut effect = effect.clone();
+        if let ScalarLoanAccess::GenericArgumentReturn { mutable: false, .. } = effect.access {
+            effect.access = ScalarLoanAccess::SharedReturnCopy;
+            effect.width = width;
+        }
+        if effect.parameter != 0 || effect.width != width
+            || !matches!(effect.access, ScalarLoanAccess::SharedReturnCopy | ScalarLoanAccess::SharedReturnStatic(_))
+        {
+            return None;
+        }
+        let mut decls = Vec::new();
+        let mut arbitrary = |name: &str, typ: &Typ| {
+            let id = VarIdent(Arc::new(format!("loan_refine_{name}%")), VarIdentDisambiguate::AirLocal);
+            decls.push(uninitialized_spec(s, id.clone(), typ));
+            var(s, &id, typ)
+        };
+        let loan = self.operations["ln"].1.clone();
+        let m = arbitrary("state", &self.operations["initial_state"].1);
+        let p = arbitrary("parent", &self.operations["owner"].1);
+        let a = arbitrary("argument", &loan);
+        let first = arbitrary("first", &loan);
+        let second = arbitrary("second", &loan);
+        let result = arbitrary("result", &loan);
+        let w = integer(s, width);
+        let pre_c = self.call(s, "shared_callback_entry", vec![
+            m.clone(), p.clone(), a.clone(), w.clone(), first.clone(), second.clone(), result.clone(),
+        ]);
+        let names = shared_return::Names::new(s, self, &effect.access, |_| None, None, |label| match label {
+            "loan_static_constant%" => first.clone(),
+            "loan_static_reborrow%" => second.clone(),
+            _ => result.clone(),
+        })?;
+        let pre_k = names.entry(s, self, vec![m.clone(), p.clone(), a.clone(), w.clone()], width);
+        let (tag_k, exit_k) = names.result(s, self, vec![m.clone(), p.clone(), a.clone()]);
+        // The witness of the interface's outcome existential: the target's
+        // own case of `shared_callback_choice`.
+        let (returned, root) = match &effect.access {
+            ScalarLoanAccess::SharedReturnStatic(global) => {
+                (crate::ast_util::mk_bool(s, false), self.static_name(s, global))
+            }
+            _ => (crate::ast_util::mk_bool(s, true), result.clone()),
+        };
+        let mut outcome = vec![m.clone(), p.clone(), a.clone(), w.clone(), first, second, result];
+        outcome.extend([returned.clone(), root.clone()]);
+        let choice = self.call(s, "shared_callback_choice", vec![m.clone(), root, w.clone(), returned]);
+        let tag_c = self.call(s, "shared_callback_tag", outcome.clone());
+        let exit_c = self.call(s, "shared_callback_exit", outcome);
+        let mut premise = pre_c;
+        if let ScalarLoanAccess::SharedReturnStatic(global) = &effect.access {
+            let world = self.call(s, "static_world", vec![m, self.static_name(s, global), integer(s, global.width)]);
+            premise = premise.new_x(ExprX::Logical(LogicalOp::And, premise.clone(), world));
+        }
+        let and = |x: Expr, y: Expr| x.new_x(ExprX::Logical(LogicalOp::And, x.clone(), y));
+        let goal = and(and(and(pre_k, choice), mk_eq(s, &tag_k, &tag_c)), mk_eq(s, &exit_k, &exit_c));
+        Some((decls, mk_implies(s, &premise, &goal)))
+    }
+
+    /// The proved effects a call to `fun` can have: its own effect, or, for a
+    /// call through an obligation-free pointer, the effect of every target in
+    /// its complete target set (requirement 9). `Err` names the first callee
+    /// without a proved effect, so that the caller is retried once it is proved.
+    pub(super) fn call_effects(&self, fun: &Fun) -> Result<Vec<&ScalarLoanEffect>, Fun> {
+        match self.effect_aliases.get(fun) {
+            Some(targets) => {
+                targets.iter().map(|t| self.effects.get(t).ok_or_else(|| t.clone())).collect()
+            }
+            None => self.effects.get(fun).map(|e| vec![e]).ok_or_else(|| fun.clone()),
         }
     }
 
@@ -1025,9 +1164,17 @@ impl Frame<'_> {
             && let ExprX::Call { target: target @ CallTarget::Fun(CallTargetKind::Static, fun, _, _, attrs),
                                   args, post_args, body: None } = &value.x
             && !attrs.array_to_slice_coercion {
-            if !self.model.effects.get(fun).is_some_and(|e| e.access.returns_reference()) {
-                self.missing_contract = Some((fun.clone(), value.span.clone()));
-                return None;
+            match self.model.call_effects(fun) {
+                _ if self.model.interface_calls.contains_key(fun) => {}
+                Ok(effects) if effects.iter().all(|e| e.access.returns_reference()) => {}
+                Ok(_) => {
+                    self.missing_contract = Some((fun.clone(), value.span.clone()));
+                    return None;
+                }
+                Err(unproved) => {
+                    self.missing_contract = Some((unproved, value.span.clone()));
+                    return None;
+                }
             }
             let adjustments = match self.info.elided_mut_borrows.get(&value.span.id) {
                 Some(crate::resolution_inference::ElidedMutBorrows::SamePlace(spans))
@@ -1125,6 +1272,30 @@ impl Frame<'_> {
                     self.function_handles.insert(b.name.clone());
                     out.push(st.clone());
                 }
+                // A conditional selecting between function handles (a join,
+                // requirement 9): only its condition is evaluated against
+                // memory; each branch designates no storage.
+                StmtX::Decl {
+                    pattern,
+                    mode: mode @ Some((Mode::Exec, _)),
+                    init: Some(p),
+                    els: None,
+                    assert_irrefutable,
+                } if let PatternX::Var(b) = &pattern.x
+                        && is_function_handle(&b.typ)
+                        && let PlaceX::Temporary(v) = &p.x
+                        && handle_shape(v, &self.function_handles) =>
+                {
+                    let value = self.handle_value(v)?;
+                    self.function_handles.insert(b.name.clone());
+                    out.push(st.new_x(StmtX::Decl {
+                        pattern: pattern.clone(),
+                        mode: *mode,
+                        init: Some(p.new_x(PlaceX::Temporary(value))),
+                        els: None,
+                        assert_irrefutable: *assert_irrefutable,
+                    }));
+                }
                 StmtX::Decl {
                     pattern,
                     mode: mode @ Some((Mode::Exec, _)),
@@ -1219,7 +1390,21 @@ impl Frame<'_> {
     ) -> Option<Expr> {
         // Keep the executable trait call and its original operand adjustments.
         // The monitor may consume a contract from the selected implementation.
-        let fun = super::retained::resolved_callee(target)?;
+        let mut fun = super::retained::resolved_callee(target)?;
+        let model = self.model;
+        if let Some(width) = model.interface_calls.get(fun) {
+            return self.pointer_interface_call(e, target, args, post_args, *width, delivered_slot);
+        }
+        if let Some(alias_targets) = model.effect_aliases.get(fun) {
+            // Requirement 9: a call through an obligation-free pointer takes
+            // its targets' own proved effects; nothing is synthesized here.
+            // Under the removed-guarantee control every call goes through the
+            // join path, which then assumes nothing about the outcome.
+            if model.control || alias_targets.len() > 1 {
+                return self.pointer_join_call(e, target, args, post_args, alias_targets, delivered_slot);
+            }
+            fun = &alias_targets[0];
+        }
         if *fun == crate::fun!(CrateId::Vstd => "array"; "array_fill_for_copy_types")
             && let [element] = args.as_slice()
             && matches!(&*element.typ, TypX::Bool | TypX::Int(_))
@@ -1339,6 +1524,238 @@ impl Frame<'_> {
         } else {
             let post = self.model.call(s, "shared_scalar_exit", effect_args);
             out.push(assign_local(s, self.monitor.clone(), post));
+        }
+        Some(mk_block(s, out, Some(result)))
+    }
+
+    /// A call through an obligation-free pointer, instrumented from its
+    /// complete target set (requirement 9). Every target's proved entry
+    /// condition is asserted; the outcome pair (outgoing monitor, result tag)
+    /// is assumed to be one target's whole proved outcome, never a mix
+    /// (requirement 2). Nothing is synthesized: a target without a proved
+    /// shared-return effect leaves the call uncovered, to be retried when the
+    /// target's own body certifies one. Under the removed-guarantee control
+    /// (requirement 16) only the result's tag is unconstrained: the entry
+    /// obligations and the outgoing monitor stay, so a use of the result that
+    /// needs the callback's guarantee fails and the caller's own loans do not.
+    /// A call through a pointer of unknown targets (requirement 10): the
+    /// caller establishes the callback interface's entry and gets only its
+    /// outcome, the joint (monitor, result tag) of one admitted provider.
+    fn pointer_interface_call(
+        &mut self,
+        e: &Expr,
+        target: &CallTarget,
+        args: &Exprs,
+        post_args: &Option<Expr>,
+        width: usize,
+        delivered_slot: Option<&VarIdent>,
+    ) -> Option<Expr> {
+        let model = self.model;
+        let [arg] = args.as_slice() else { return None };
+        if post_args.is_some() {
+            return None;
+        }
+        if self.nested_names.is_none() && self.input.as_ref().is_some_and(|i| i.frame_key.is_none()) {
+            return None;
+        }
+        self.readable_origins.clear();
+        let s = &e.span;
+        let mut out = Vec::new();
+        let id = self.temp("loan_call_value%");
+        out.extend(self.reference(&PlaceX::spec_temporary(arg.clone()), &id)?);
+        let parent = self.tag(&arg.span, &id)?;
+        let saved = vec![var(&arg.span, &id, &arg.typ)];
+        out.push(bind(&arg.span, id, arg.clone(), Mode::Exec));
+        let name = self.name(s, &mut out);
+        let first = self.name(s, &mut out);
+        let second = self.name(s, &mut out);
+        let result_name = self.name(s, &mut out);
+        let names = vec![name, integer(s, width), first, second, result_name];
+        let mut entry = vec![self.state(s), parent.clone()];
+        entry.extend(names.iter().cloned());
+        out.push(self.check(
+            s,
+            model.call(s, "shared_callback_entry", entry),
+            "loan check: the call must establish the callback interface of the pointer type".into(),
+        ));
+        let id = self.temp("loan_call_result%");
+        let result = var(s, &id, &e.typ);
+        out.push(bind(
+            s,
+            id,
+            e.new_x(ExprX::Call {
+                target: target.clone(),
+                args: Arc::new(saved),
+                post_args: None,
+                body: None,
+            }),
+            Mode::Exec,
+        ));
+        let owner_typ = model.operations["owner"].1.clone();
+        let loan_typ = model.operations["ln"].1.clone();
+        let bool_typ = Arc::new(TypX::Bool);
+        // The outcome existential in skolemized form: fresh `returned` and
+        // `root`, the choice assumed, the selected outcome assigned.
+        let returned_id = self.temp("loan_callback_returned%");
+        let root_id = self.temp("loan_callback_root%");
+        out.push(uninitialized_spec(s, returned_id.clone(), &bool_typ));
+        out.push(uninitialized_spec(s, root_id.clone(), &loan_typ));
+        let returned = var(s, &returned_id, &bool_typ);
+        let root = var(s, &root_id, &loan_typ);
+        let mut outcome = vec![self.state(s), parent];
+        outcome.extend(names);
+        outcome.extend([returned.clone(), root.clone()]);
+        let choice = model.call(s, "shared_callback_choice", vec![self.state(s), root, integer(s, width), returned]);
+        let after = model.call(s, "shared_callback_exit", outcome.clone());
+        out.push(stmt(SpannedTyped::new(s, &unit_typ(), ExprX::AssertAssume {
+            is_assume: true,
+            expr: self.when_admitted(s, choice),
+            msg: None,
+        })));
+        let tag_id = self.temp("loan_transferred_tag%");
+        if model.control {
+            // Requirement 16: keep the monitor outcome, so the caller's own
+            // loans keep their state, and drop only the guarantee about the
+            // returned reference: its tag is unconstrained.
+            out.push(uninitialized_spec(s, tag_id.clone(), &owner_typ));
+        } else {
+            out.push(bind(s, tag_id.clone(), model.call(s, "shared_callback_tag", outcome), Mode::Spec));
+        }
+        let tag = var(s, &tag_id, &owner_typ);
+        out.push(assign_local(s, self.monitor.clone(), after));
+        let delivered = self.temp("loan_delivered_ref%");
+        self.retag(s, tag, &delivered, false, &mut out);
+        if let Some(slot) = delivered_slot {
+            out.push(assign_local(s, slot.clone(), self.tag(s, &delivered)?));
+        }
+        Some(mk_block(s, out, Some(result)))
+    }
+
+    fn pointer_join_call(
+        &mut self,
+        e: &Expr,
+        target: &CallTarget,
+        args: &Exprs,
+        post_args: &Option<Expr>,
+        targets: &[Fun],
+        delivered_slot: Option<&VarIdent>,
+    ) -> Option<Expr> {
+        let model = self.model;
+        let mut effects = Vec::new();
+        for t in targets {
+            let Some(effect) = model.effects.get(t) else {
+                if model.scalar_functions.contains(t) {
+                    self.missing_contract = Some((t.clone(), e.span.clone()));
+                }
+                return None;
+            };
+            effects.push(effect);
+        }
+        // The joined pointer type fixes one protected argument and one width
+        // across targets; only shared returns with position-independent names
+        // are joined here.
+        let first_effect = *effects.first()?;
+        let parameter = first_effect.parameter;
+        if effects.iter().any(|eff| {
+            eff.parameter != parameter || eff.width != first_effect.width
+                || !eff.access.is_shared() || !eff.access.returns_reference()
+                || matches!(eff.access, ScalarLoanAccess::SharedReturnStored(_))
+        }) {
+            return None;
+        }
+        if self.nested_names.is_none() && self.input.as_ref().is_some_and(|i| i.frame_key.is_none()) {
+            return None;
+        }
+        self.readable_origins.clear();
+        let mut out = Vec::new();
+        let mut saved = Vec::new();
+        let mut parent = None;
+        for (i, arg) in args.iter().enumerate() {
+            let id = self.temp("loan_call_value%");
+            let value = if i == parameter {
+                out.extend(self.reference(&PlaceX::spec_temporary(arg.clone()), &id)?);
+                parent = self.tag(&arg.span, &id);
+                arg.clone()
+            } else {
+                self.expr(arg)?
+            };
+            saved.push(var(&arg.span, &id, &value.typ));
+            out.push(bind(&arg.span, id, value, Mode::Exec));
+        }
+        let s = &e.span;
+        let parent = parent?;
+        let name = self.name(s, &mut out);
+        let mut branch_names = Vec::new();
+        for effect in &effects {
+            let names = shared_return::Names::new(
+                s, model, &effect.access, |i| saved.get(i).cloned(), None,
+                |_| self.name(s, &mut out),
+            )?;
+            branch_names.push(names);
+        }
+        for (effect, names) in effects.iter().zip(&branch_names) {
+            let entry_args =
+                vec![self.state(s), parent.clone(), name.clone(), integer(s, effect.width)];
+            let condition = names.entry(s, model, entry_args, effect.width);
+            out.push(self.check(
+                s,
+                condition,
+                "loan check: the call must establish the protected shared argument for every possible target".into(),
+            ));
+        }
+        let id = self.temp("loan_call_result%");
+        let result = var(s, &id, &e.typ);
+        let saved = Arc::new(saved);
+        out.push(bind(
+            s,
+            id,
+            e.new_x(ExprX::Call {
+                target: target.clone(),
+                args: saved.clone(),
+                post_args: post_args.clone(),
+                body: None,
+            }),
+            Mode::Exec,
+        ));
+        let owner_typ = model.operations["owner"].1.clone();
+        let state_typ = model.operations["initial_state"].1.clone();
+        let tag_id = self.temp("loan_transferred_tag%");
+        let after_id = self.temp("loan_join_state%");
+        out.push(uninitialized_spec(s, tag_id.clone(), &owner_typ));
+        out.push(uninitialized_spec(s, after_id.clone(), &state_typ));
+        let tag = var(s, &tag_id, &owner_typ);
+        let after = var(s, &after_id, &state_typ);
+        {
+            // Requirement 16: the control keeps each target's monitor outcome,
+            // so the caller's own loans keep their state, and drops only the
+            // guarantee about the returned reference: its tag is unconstrained.
+            let mut disjunction: Option<Expr> = None;
+            for names in &branch_names {
+                let effect_args = vec![self.state(s), parent.clone(), name.clone()];
+                let (branch_tag, branch_post) = names.result(s, model, effect_args);
+                let posts = mk_eq(s, &after, &branch_post);
+                let both = if model.control {
+                    posts
+                } else {
+                    let tags = mk_eq(s, &tag, &branch_tag);
+                    tags.new_x(ExprX::Logical(LogicalOp::And, tags.clone(), posts))
+                };
+                disjunction = Some(match disjunction {
+                    None => both,
+                    Some(d) => d.new_x(ExprX::Logical(LogicalOp::Or, d.clone(), both)),
+                });
+            }
+            out.push(stmt(SpannedTyped::new(s, &unit_typ(), ExprX::AssertAssume {
+                is_assume: true,
+                expr: self.when_admitted(s, disjunction?),
+                msg: None,
+            })));
+        }
+        out.push(assign_local(s, self.monitor.clone(), after));
+        let delivered = self.temp("loan_delivered_ref%");
+        self.retag(s, tag, &delivered, false, &mut out);
+        if let Some(slot) = delivered_slot {
+            out.push(assign_local(s, slot.clone(), self.tag(s, &delivered)?));
         }
         Some(mk_block(s, out, Some(result)))
     }
@@ -1807,6 +2224,30 @@ impl Frame<'_> {
             *expr = checked;
             Ok(replaced)
         }).ok()
+    }
+
+    /// The instrumented form of a `handle_shape` value: each condition is an
+    /// ordinary expression; the handles themselves access no memory.
+    fn handle_value(&mut self, e: &Expr) -> Option<Expr> {
+        let x = match &e.x {
+            ExprX::UnaryOpr(..) => return Some(e.clone()),
+            ExprX::ReadPlace(p, k) => match &p.x {
+                PlaceX::Local(_) => return Some(e.clone()),
+                PlaceX::Temporary(t) => {
+                    ExprX::ReadPlace(p.new_x(PlaceX::Temporary(self.handle_value(t)?)), k.clone())
+                }
+                _ => return None,
+            },
+            ExprX::Block(stmts, Some(tail)) if stmts.is_empty() => {
+                ExprX::Block(stmts.clone(), Some(self.handle_value(tail)?))
+            }
+            ExprX::If(c, y, Some(n)) => {
+                let c = self.expr(c)?;
+                ExprX::If(c, self.handle_value(y)?, Some(self.handle_value(n)?))
+            }
+            _ => return None,
+        };
+        Some(e.new_x(x))
     }
 
     fn expr_inner(&mut self, e: &Expr) -> Option<Expr> {
@@ -2316,6 +2757,7 @@ pub(super) fn scalar_parameter<'a>(&self, f: &'a Function) -> Option<(usize, &'a
                 found = Some((index, p, size(target)?));
             }
             TypX::Bool | TypX::Int(_) => {}
+            _ if is_function_handle(&p.x.typ) => {}
             _ => return None,
         }
     }
@@ -2550,7 +2992,8 @@ pub(super) fn instrument(
         && f.x
             .params
             .iter()
-            .any(|p| !plain_storage(&p.x.typ, &model.layouts) || p.x.mode != Mode::Exec)
+            .any(|p| !(plain_storage(&p.x.typ, &model.layouts) || is_function_handle(&p.x.typ))
+                || p.x.mode != Mode::Exec)
     {
         return Err(PhysicalCoverage::ParameterNeedsLowering);
     }
@@ -2562,20 +3005,29 @@ pub(super) fn instrument(
     let mut branches = false;
     let mut used_fields = BTreeSet::new();
     let mut statics = BTreeSet::new();
+    let mut interface_call = false;
     expr_visitor_walk(body, &mut |e| {
         if proof_observation(e) {
             return VisitorControlFlow::Return;
         }
         has_loop |= matches!(&e.x, ExprX::Loop { .. });
-        if let ExprX::Call { target: CallTarget::Fun(CallTargetKind::Static, callee, ..), .. } = &e.x
-            && let Some(effect) = model.effects.get(callee)
-        {
-            match &effect.access {
-                ScalarLoanAccess::SharedReturnStored(slot) => {
-                    used_fields.insert((slot.datatype.clone(), slot.field.clone()));
+        if let ExprX::Call { target: CallTarget::Fun(CallTargetKind::Static, callee, ..), .. } = &e.x {
+            interface_call |= model.interface_calls.contains_key(callee);
+            let direct = model.effects.get(callee).into_iter();
+            let aliased = model
+                .effect_aliases
+                .get(callee)
+                .into_iter()
+                .flatten()
+                .filter_map(|t| model.effects.get(t));
+            for effect in direct.chain(aliased) {
+                match &effect.access {
+                    ScalarLoanAccess::SharedReturnStored(slot) => {
+                        used_fields.insert((slot.datatype.clone(), slot.field.clone()));
+                    }
+                    ScalarLoanAccess::SharedReturnStatic(global) => { statics.insert(global.clone()); }
+                    _ => {}
                 }
-                ScalarLoanAccess::SharedReturnStatic(global) => { statics.insert(global.clone()); }
-                _ => {}
             }
         }
         writes_referent |=
@@ -2604,8 +3056,10 @@ pub(super) fn instrument(
         }
         VisitorControlFlow::Recurse
     });
+    // A call through a pointer of unknown targets needs a supply of fresh
+    // names for its outcomes, which the frame key provides.
     let nested = parameter.as_ref().is_some_and(|(_,p,_)| {
-        has_borrow && returned.is_none() && !has_loop && owners.is_empty()
+        (has_borrow || interface_call) && returned.is_none() && !has_loop && owners.is_empty()
             && matches!(&*p.x.typ, TypX::Decorate(TypDecoration::Ref, _, t) if model.width(t).is_some())
             && scalar_or_array(&f.x.outer_ret.x.typ)
     });

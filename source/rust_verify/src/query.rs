@@ -549,7 +549,7 @@ impl<'tcx> Query<'tcx> {
                 vir::loan_check::check_fn_pointer_uses(body, info, &function.span)
                     .map_err(|e| self.emit_error(e))?;
             }
-        } else if !self.get_erasure_info(fun)?.pointer_coercions.is_empty() {
+        } else if self.get_erasure_info(fun)?.pointer_coercions.values().any(|c| !c.dropped.is_empty()) {
             return Err(self.emit_error(vir::messages::error(
                 &function.span,
                 "a function-pointer coercion that drops an implied bound needs a checked body",
@@ -701,6 +701,8 @@ impl<'tcx> Query<'tcx> {
                 &res_infos,
                 crate::rust_to_vir_adts::confirmed_loan_layouts(&pre_crate.ctxt, &krate),
                 crate::driver::verifies_entire_crate(&self.args) && !self.args.no_verify,
+                self.args.loan_pointer_control,
+                self.args.rlimit,
             )
             .map_err(|e| self.emit_error(e))?;
             let mut details = self.func_details.lock().unwrap();

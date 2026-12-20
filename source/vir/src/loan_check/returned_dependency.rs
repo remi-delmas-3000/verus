@@ -85,7 +85,13 @@ pub(super) fn strip_resolve(e: &Expr) -> &Expr {
 
 /// The coercion span when the table records a dropped bound for it (rule FP1).
 fn dropped_at(info: &ResolutionInfo, coercion: &Expr) -> Option<Span> {
-    info.pointer_coercions.contains_key(&coercion.span.id).then(|| coercion.span.clone())
+    // A coercion that drops no implied bound carries no pending obligation:
+    // the pointer call then uses the target's contract as a direct call would
+    // (requirement 9), and the dependency is not marked `through_pointer`.
+    info.pointer_coercions
+        .get(&coercion.span.id)
+        .filter(|c| !c.dropped.is_empty())
+        .map(|_| coercion.span.clone())
 }
 
 impl Forward<'_> {

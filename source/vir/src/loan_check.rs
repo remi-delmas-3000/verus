@@ -860,11 +860,55 @@ fn instrument_body(
     Ok(body)
 }
 
+/// Requirement 6 at every conversion whose pointer value reaches code that
+/// sees only the pointer type (`fn_pointer::Checked::escaping`): when the
+/// pointer type has a callback interface, the body asserts the refinement of
+/// the target's proved effect to that interface, or the conversion is
+/// rejected. The assertions are closed formulas over fresh spec variables, so
+/// they hold or fail independently of the body's own coverage.
+fn refine_escaping(
+    body: &Expr,
+    checked: Option<&fn_pointer::Checked>,
+    model: &physical::Model,
+) -> Result<Expr, VirErr> {
+    let Some(checked) = checked else { return Ok(body.clone()) };
+    let mut stmts = Vec::new();
+    for (_, target, span, typ) in &checked.escaping {
+        let Some(width) = model.handle_interface(typ) else { continue };
+        let name = crate::ast_util::fun_as_friendly_rust_name(target);
+        let Some(effect) = model.effects.get(target) else {
+            return Err(error(span, format!(
+                "loan check: `{name}` is converted to a function pointer whose type has a callback interface, and the pointer reaches code that sees only that type; `{name}` has no proved loan effect, so the conversion cannot prove refinement")));
+        };
+        let Some((decls, obligation)) = model.interface_refinement(span, effect, width) else {
+            return Err(error(span, format!(
+                "loan check: the proved loan effect of `{name}` is not admitted by the callback interface of this pointer type")));
+        };
+        stmts.extend(decls);
+        stmts.push(Spanned::new(span.clone(), StmtX::Expr(SpannedTyped::new(
+            span,
+            &Arc::new(TypX::Datatype(Dt::Tuple(0), Arc::new(vec![]), Arc::new(vec![]))),
+            ExprX::AssertAssume {
+                is_assume: false,
+                expr: obligation,
+                msg: Some(error(span, format!(
+                    "loan check: the conversion of `{name}` must refine the callback interface of the pointer type"))),
+            },
+        ))));
+    }
+    if stmts.is_empty() {
+        return Ok(body.clone());
+    }
+    Ok(SpannedTyped::new(&body.span, &body.typ, ExprX::Block(Arc::new(stmts), Some(body.clone()))))
+}
+
 pub fn instrument(
     krate: &Krate,
     infos: &HashMap<Fun, Arc<ResolutionInfo>>,
     layouts: HashMap<Dt, Arc<LoanLayout>>,
     checking_local_callees: bool,
+    pointer_control: bool,
+    default_rlimit: f32,
 ) -> Result<(Krate, Vec<(Fun, PhysicalCoverage)>), VirErr> {
     let types = krate.datatypes.iter().map(|d| (d.x.name.clone(), d.clone())).collect();
     let signatures = krate
@@ -892,6 +936,7 @@ pub fn instrument(
         }
     }
     let mut model = physical::Model::new(&value_crate, layouts);
+    model.control = pointer_control;
     model.spatial_posts = posts;
     // Rule FP, checker B: the provenance edges of calls through recorded
     // pointers, and the use sites that the physical layer must instrument.
@@ -915,16 +960,28 @@ pub fn instrument(
         }
     }
     let mut lowering = fn_pointer::Lowering::new();
+    let mut interface_counts: HashMap<Fun, usize> = HashMap::new();
     for f in &mut Arc::make_mut(&mut value_crate).functions {
-        if let Some(checked) = pointer_checks.get(&f.x.name) && !checked.lowered.is_empty()
+        if let Some(checked) = pointer_checks.get(&f.x.name)
+            && (!checked.lowered.is_empty() || !checked.plain.is_empty() || !checked.opaque.is_empty())
             && let Some(body) = &f.x.body
         {
+            let before = lowering.interfaces.len();
             let body = lowering.lower(body, checked, &model)?;
+            if lowering.interfaces.len() > before {
+                interface_counts.insert(f.x.name.clone(), lowering.interfaces.len() - before);
+            }
             Arc::make_mut(f).x.body = Some(body);
         }
     }
     for (fun, effect) in &lowering.effects {
         model.effects.insert(fun.clone(), effect.clone());
+    }
+    for (fun, targets) in &lowering.aliases {
+        model.effect_aliases.insert(fun.clone(), targets.clone());
+    }
+    for (fun, width) in &lowering.interfaces {
+        model.interface_calls.insert(fun.clone(), *width);
     }
     let krate = &value_crate;
     let mut leaves = HashMap::new();
@@ -1010,6 +1067,20 @@ pub fn instrument(
                     .secondary_label(coercion, "the coercion drops the bound here"));
             }
             let body = lowering.restore(&body)?;
+            let body = refine_escaping(&body, pointer_checks.get(&f.x.name), &model)?;
+            // Each call through a callback interface makes the solver refute
+            // both admitted outcomes for the rest of the body. Measured on
+            // `apply` (one such call): 36.75M rlimit units against the
+            // default limit of 30M (rlimit 10), evidence/tbmon/runs/
+            // 2026-12-19-apply-demo. A body with k such calls gets 3k times
+            // the default limit, unless the function sets its own.
+            if let Some(k) = interface_counts.get(&f.x.name)
+                && status.instruments()
+                && f.x.attrs.rlimit.is_none()
+                && default_rlimit.is_finite()
+            {
+                Arc::make_mut(&mut Arc::make_mut(f).x.attrs).rlimit = Some(default_rlimit * 3.0 * *k as f32);
+            }
             coverage.push((f.x.name.clone(), status));
             surface::reject_residual(&body)?;
             let no_calls = HashMap::new();
