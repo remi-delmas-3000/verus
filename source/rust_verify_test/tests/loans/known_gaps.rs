@@ -85,3 +85,116 @@ fn gap_apply_opaque_v2() {
         .step(run(B, "apply_opaque_v2.rs").coverage_not("uses", "missing_call_contract"))
         .check();
 }
+
+const CFG: &str = "rustc_rejects";
+
+/// composed/pointer_loop.rs: a reference returned through a function pointer and read in a
+/// loop. rustc accepts the safe function and Miri reports no UB. After the direct call
+/// `first(&a)` the same loop verifies. Intended: mode L verifies the file.
+#[test]
+#[ignore = "known gap: a reference returned through a function pointer loses its loan in a loop"]
+fn gap_composed_pointer_loop() {
+    case("gap_composed_pointer_loop")
+        .file("pointer_loop.rs", include_str!("fixtures/composed/pointer_loop.rs"))
+        .step(run(L, "pointer_loop.rs").succeeds())
+        .check();
+}
+
+/// composed/loop_reserved.rs: reads of the owner in a loop leave an unwritten mutable loan
+/// Reserved, so the write after the loop is permitted (Miri: no UB for n = 0 to 3). Without
+/// the loop, or without the reads, the checker verifies. Intended: mode B verifies
+/// `ok_reads_then_write`.
+#[test]
+#[ignore = "known gap: the loop invariant does not keep a mutable loan Reserved under foreign reads"]
+fn gap_composed_loop_reserved() {
+    case("gap_composed_loop_reserved")
+        .file("loop_reserved.rs", include_str!("fixtures/composed/loop_reserved.rs"))
+        .step(
+            run(B, "loop_reserved.rs")
+                .args(&["--cfg", CFG, "--verify-root", "--verify-function", "ok_reads_then_write"])
+                .succeeds(),
+        )
+        .check();
+}
+
+/// composed/protector_end.rs: `keep` and `keep_write` return their mutable argument and also
+/// read a shared argument. Intended: both callers get a loan proof; `ok_write_after_return`
+/// verifies, and `ub_write_during_call` is rejected (Miri: UB at the write in `keep_write`,
+/// after the shared argument's read conflicted the protected mutable parameter).
+#[test]
+#[ignore = "known gap: no rule for a function that returns its mutable argument (returned_reference_needs_lowering)"]
+fn gap_composed_protector_end() {
+    case("gap_composed_protector_end")
+        .file("protector_end.rs", include_str!("fixtures/composed/protector_end.rs"))
+        .step(
+            run(B, "protector_end.rs")
+                .args(&[
+                    "--cfg",
+                    CFG,
+                    "--verify-root",
+                    "--verify-function",
+                    "ok_write_after_return",
+                ])
+                .succeeds()
+                .coverage_not("ok_write_after_return", "missing_call_contract"),
+        )
+        .step(
+            run(B, "protector_end.rs")
+                .args(&["--cfg", CFG, "--verify-root", "--verify-function", "ub_write_during_call"])
+                .fails()
+                .coverage_not("ub_write_during_call", "missing_call_contract"),
+        )
+        .check();
+}
+
+/// composed/branch_correlated.rs: the `if` expression form of the two functions that assign
+/// `r` in each branch, which mode B already decides as Miri does. Intended: the same verdicts,
+/// with a loan proof.
+#[test]
+#[ignore = "known gap: a reference selected by an if expression is unsupported_body"]
+fn gap_composed_branch_if_expr() {
+    case("gap_composed_branch_if_expr")
+        .file("branch_correlated.rs", include_str!("fixtures/composed/branch_correlated.rs"))
+        .step(
+            run(B, "branch_correlated.rs")
+                .args(&[
+                    "--cfg",
+                    CFG,
+                    "--verify-root",
+                    "--verify-function",
+                    "ok_write_other_if_expr",
+                ])
+                .succeeds()
+                .coverage_not("ok_write_other_if_expr", "unsupported_body"),
+        )
+        .step(
+            run(B, "branch_correlated.rs")
+                .args(&[
+                    "--cfg",
+                    CFG,
+                    "--verify-root",
+                    "--verify-function",
+                    "ub_write_selected_if_expr",
+                ])
+                .fails()
+                .coverage_not("ub_write_selected_if_expr", "unsupported_body"),
+        )
+        .check();
+}
+
+/// composed/field_parent.rs: `*mp = Pair { .. }` disables the field reborrow `ra`, so the
+/// later write `*ra = 4` is undefined behavior (Miri). Intended: mode B rejects
+/// `ub_record_write` with a loan proof, as it rejects `ub_same_field_write`.
+#[test]
+#[ignore = "known gap: a whole-record store through a mutable reference is unsupported_body"]
+fn gap_composed_record_write() {
+    case("gap_composed_record_write")
+        .file("field_parent.rs", include_str!("fixtures/composed/field_parent.rs"))
+        .step(
+            run(B, "field_parent.rs")
+                .args(&["--cfg", CFG, "--verify-root", "--verify-function", "ub_record_write"])
+                .fails()
+                .coverage_not("ub_record_write", "unsupported_body"),
+        )
+        .check();
+}

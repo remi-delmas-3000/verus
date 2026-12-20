@@ -9,6 +9,7 @@ mod common;
 mod harness;
 
 mod acceptance;
+mod composed;
 mod cross_crate;
 mod dropped_bounds;
 mod gallery;

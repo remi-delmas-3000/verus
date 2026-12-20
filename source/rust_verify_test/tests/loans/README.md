@@ -10,11 +10,11 @@ without notice. The design notes are in [`source/docs/loans/`](../../../docs/loa
 From `source/`:
 
 ```sh
-vargo test -p rust_verify_test --test loans                # 144 tests
-vargo test -p rust_verify_test --test loans -- --ignored   # 7 known gaps; each fails today
+vargo test -p rust_verify_test --test loans                # 152 tests
+vargo test -p rust_verify_test --test loans -- --ignored   # 12 known gaps; each fails today
 ```
 
-With 8 test threads on a debug build the first command takes 193 s (measured 2026-12-20).
+With 8 test threads on a debug build the first command took 265 s (measured 2026-12-20).
 
 ## Modes
 
@@ -51,6 +51,7 @@ a change in coverage fails the test.
 | Module | Content |
 | --- | --- |
 | `acceptance.rs` | One-crate programs for loan effects carried through function pointers: a single target, a join, the opaque consumer `apply`, and their negative and control runs. |
+| `composed.rs` | Eight scenarios that pair safe and undefined-behavior functions differing in one statement, each exercising one Tree Borrows interaction; Miri gives the verdict of every function (below). |
 | `cross_crate.rs` | Provider, consumer and caller in separate crates; the provider built without `--check-loans`; a borrowed external_body provider; callers verified without the provider's source. |
 | `rules.rs` | The deciding programs of the function-pointer rules in `IMPLEMENTATION-DESIGN.md`. |
 | `dropped_bounds.rs` | Coercions that drop implied bounds (rust#25860) and their neighbors, in modes A and B. |
@@ -61,6 +62,51 @@ a change in coverage fails the test.
 The programs are in `fixtures/<module>/`. Their file names keep the identifiers that the
 design notes cite (`v06_join_correlated.rs`, `x03_extbody_getter.rs`), so a citation finds
 its test.
+
+## Composed scenarios
+
+Each fixture in `fixtures/composed/` combines two or three primitives (a reborrow, a parent or
+owner access, a method receiver, a protected argument, a field projection, a loop, a branch, a
+call through a function pointer) so that the verdict depends on their interaction. Its `ok_`
+and `ub_` functions differ in one statement, and its header states the Tree Borrows rule
+involved. rustc's borrow check rejects the functions marked `#[cfg(rustc_rejects)]`. The
+tests compile them only with `--cfg rustc_rejects`, in modes A, B and C. Mode A pins rustc's
+rejections, mode L checks the functions rustc accepts, mode B checks all of them, and mode C
+shows that the pointer scenarios depend on the effect the pointer carries.
+
+The verdicts come from Miri with `-Zmiri-tree-borrows` on the plain-Rust mirror
+`fixtures/composed/miri/composed_miri.rs`. Where rustc rejects the Verus program, the mirror
+creates the conflicting reference from a raw pointer with the same parent, so the retags and
+accesses are unchanged. On rustc 1.96.0-nightly (b90dc1e59 2026-03-04), 33 runs cover every
+function, and each argument value n = 0 to 3 or c = true and false. Every `ok_` function has
+no UB. Every `ub_` function has UB at the access named in its header; the loop needs n >= 2
+and the branch c = true. To repeat a run:
+
+```sh
+miri --sysroot "$(cargo +nightly miri setup --print-sysroot)" --edition 2024 \
+    -Zmiri-tree-borrows composed_miri.rs -- ub_write_then_read_in_loop 2
+```
+
+Mode B against Miri, on the 23 functions (measured 2026-12-20):
+
+| Fixture | Functions | Same verdict, with a loan proof | Difference |
+| --- | --- | --- | --- |
+| `parent_access` | 4 | 4 | none |
+| `two_phase` | 3 | 3 | the undefined behavior inside `bump` is reported at the call |
+| `field_parent` | 3 | 2 | `ub_record_write` is `unsupported_body` |
+| `loop_reserved` | 2 | 1 | `ok_reads_then_write` is rejected at the write after the loop |
+| `branch_correlated` | 4 | 2 | the two `if` expression forms are `unsupported_body` |
+| `protector_end` | 2 | 0 | `keep` and `keep_write` report `returned_reference_needs_lowering`, their callers `missing_call_contract` |
+| `pointer_field` | 3 | 3 | none; mode L agrees on the function rustc accepts |
+| `pointer_loop` | 2 | 1 | `ok_reads_then_owner_write`, which rustc accepts, is rejected in modes L and B |
+
+No function with undefined behavior verifies with a loan proof. The safe functions of
+`loop_reserved` and `pointer_loop` are false alarms. Each primitive of those two
+compositions verifies on its own: the loop without the owner reads, the owner reads without
+the loop, and the loop after a direct call `first(&a)` in place of the pointer call. In the
+two unsafe loop functions mode B also reports an owner access that Tree Borrows permits
+(`loop_reserved.rs:52:13`, `pointer_loop.rs:57:9`); the tests pin these sites as well. Five
+ignored tests in `known_gaps.rs` state the intended outcomes.
 
 ## Origin of the expectations
 
@@ -84,6 +130,11 @@ Each test in `known_gaps.rs` is ignored and states the outcome the design requir
 | `gap_p2_discard_alone` | `apply_discard` instrumented | `unsupported_body` | open requirement 7: a discarded result is not lowered |
 | `gap_p1a_twice_alone` | mode B verifies | resource limit exceeded at 10:1 | rule 10: two interface calls exceed the scaled limit |
 | `gap_apply_opaque_v2` | `uses` covered by an exported frame effect | `missing_call_contract` | open requirement 5 |
+| `gap_composed_pointer_loop` | mode L verifies | rejected at `*r` in the loop and at the loop invariant | composed finding 1 |
+| `gap_composed_loop_reserved` | `ok_reads_then_write` verifies in mode B | rejected at the write `*m` after the loop | composed finding 2 |
+| `gap_composed_protector_end` | both callers have a loan proof; the unsafe one is rejected | `missing_call_contract`; both succeed | composed finding 3 |
+| `gap_composed_branch_if_expr` | both `if` expression functions have a loan proof; the unsafe one is rejected | `unsupported_body`; both succeed | composed finding 4 |
+| `gap_composed_record_write` | `ub_record_write` rejected with a loan proof | `unsupported_body`; succeeds | composed finding 5 |
 
 Three open items have no ignored test, because their intended outcome is not a different
 verdict. Open requirement 2: the identity effect at a residual-bearing call is applied
