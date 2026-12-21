@@ -1,26 +1,111 @@
-# Stage 2 · one language for direct-call loan contracts
+# Loan contracts in Verus
 
-Start with the [design decisions](src/decisions.md) for the implementation requirements and their regression cases.
+This is the language specification for Stage 2. The [engineering instructions](IMPLEMENTATION.md)
+cover representation and lowering. The [audit](REQUIREMENTS.md) defines acceptance.
+The language must support arbitrary compositions of primitives. Adding a
+provider with a different number of arguments or a new return shape should
+require a new formula only. Author-written and inferred clauses have identical meaning.
 
-**Decision.** Extend the reference values Verus already reasons about. Give those values tag projections and use them in ordinary contract formulas. Infer and export formulas in the same language that authors use. A new combination of arguments, branches or aggregate fields should need no new effect kind.
+## What can be written today
 
-The representation and direction are settled. The spelling and primitive signatures below are a proposal for review. The [first Stage 2 experiments](STAGE-2.md) use the earlier specialized implementation.
+The [provider](../../rust_verify_test/tests/loans/fixtures/clauses/provider.rs)
+and [client](../../rust_verify_test/tests/loans/fixtures/clauses/client.rs)
+are executable references for this subset. With `--check-loans`, the provider uses
 
-## Represent tags in VIR
+```rust,ignore
+macro_rules! from {
+    ($r:expr, $x:expr) => {
+        verus_proof_expr!(loans::below_tags(loans::tag($r), loans::tag($x))
+            && loans::span($r) == loans::span($x))
+    };
+}
 
-| Rust type | Existing representation in the fork | Target verification representation |
+pub fn project<'a>(x: &'a u32, y: &u32) -> (r: &'a u32)
+    ensures from!(r, x), loans::readable(r),
+{ x }
+```
+
+The alias is expanded before classification. The same alias works for
+`identity(x)`. Their whole-referent origin guarantees agree. Their complete
+effects can differ because y also crosses the call boundary. The caller can
+compare equal contents and still disprove a common allocation.
+
+Current contexts include checked assertions, selected loop invariants, spatial
+ghost observations and selected monomorphic return guarantees. The [context
+checker](../../vir/src/loan_check/surface.rs#L157) rejects remaining signature
+observations, unsupported old-expression contexts and observations hidden
+in closures. General entry requirements, user-defined clause functions,
+raw pointer observations and public transition formulas below are **proposals**.
+Unless explicitly identified as a fixture, snippets below use design notation.
+
+## Which state does a clause see?
+
+Consider one fixed watch I chosen independently of program branches.
+M and N denote the state of both monitor roles. Preserve the original
+expressions and their source positions through elaboration.
+
+| Boundary | Author can name | Meaning |
 | --- | --- | --- |
-| `&mut T` | `TypX::MutRef` with current and future projections | Extend this wrapper with a ghost `Ptr` field. Preserve both existing projections. |
-| `&T` | `TypDecoration::Ref` | Shared reference wrapper carrying the referent value and a ghost `Ptr`. |
-| `*mut T` | Primitive pointer | Mutable raw pointer wrapper carrying the existing raw pointer value and a ghost `Ptr`. |
-| `*const T` | Pointer with `ConstPtr` decoration | Const raw pointer wrapper carrying the existing raw pointer value and a ghost `Ptr`. |
+| Before evaluating arguments | Caller expressions | The caller proves their accesses in order under its current state. |
+| Entry M, after evaluation and before parameter retags | Actual values, pointer paths, metadata, lifetime and resource facts | `requires` states what the caller must supply. Capture mutable input paths here. |
+| Body | Current locals and monitor, saved inputs | An assertion holds at its program point. A loop invariant holds initially and after every backedge. |
+| Normal return N, after end accesses and unprotection | Saved inputs, outgoing stores, result, resources, prophecies | `ensures` describes the provider's result path before caller delivery. |
+| Continuation | Delivered result and state after any delivery retag | Transport an exit fact only when the delivery rule justifies it. Recheck later accesses. |
 
-Start at [VIR types and projections](../../vir/src/ast.rs) and [the mutable-reference encoding](../../vir/src/prelude.rs). Preserve the wrapper through SST and solver lowering. The tag is verification data. Rust layout, ABI and executable code stay unchanged.
+This is the target convention for new clauses. A current summary using a different
+boundary needs an explicit adapter and proof. Keep admission separate from ordinary
+partial correctness. A callee that never returns still must justify its accesses.
 
-- Preserve existing dereference, `old` and `final` semantics. The entry value is a snapshot. Updating the current pointee preserves the reference's own tag and future value. Replacing a reference stored *inside* the pointee changes the inner wrapper. Reborrowing constructs a child with its own tag.
-- A struct field or an enum payload has its ordinary VIR type with these wrappers at its leaves. Construction, field access, assignment, move and matching transport the wrapped values. `None` has no payload tag. Loading a stored reference checks the slot using the enclosing pointer, then obtains the referent tag from the loaded value.
-- Separate ordinary value equality from tag equality. Equal integers tell us nothing about their lenders. Preserve raw pointer address observations independently of provenance. Obtaining a raw pointer's tag must never require reading its pointee.
-- Keep the chosen watch and its evolving permissions in the monitor. A tag identifies a pointer for the proof. It does not confer permanent access. The existing shadow locals and specialized effect summaries are migration inputs, not a second public semantics.
+### Four kinds of expressions
+
+```text
+g    ::= watch-independent Verus proposition
+tag  ::= tag(path)
+p    ::= readable(path) | writable(path) | below(path,path)
+       | below_tags(tag,tag)
+c    ::= g | p | c && c | g ==> c | if g then c else c
+       | match shared_value { pattern [if g] => c, ... }
+rel  ::= relation on two snapshots for a single bound watch
+```
+
+A path identifies a typed reference value at one observation point. In a
+variant arm it must be initialized under that arm's discriminant. A tag term
+is opaque. A clause has a universal interpretation even though its spelling
+in vstd uses `bool`. A local relation cannot flow back into g. A shared guard
+must remain shared after substitution of actuals for formals.
+
+| Primitive | Result and interpretation |
+| --- | --- |
+| `tag(r)` | Opaque Tag from the same Ptr used for r. No memory event. Currently use directly inside `below_tags`. |
+| `below(c,p)`, `below_tags(tag(c),tag(p))` | Universal ancestry including self. The [local test](../../vstd/loans.rs#L139) checks common allocation and inheritance of each selected ancestor bit. This does not imply equal spans or current readability. |
+| `span(r)`, `extent(r)` | Shared Span with allocation identity and half-open offsets. Compare spans as geometry. |
+| `same_alloc(a,b)`, `disjoint(a,b)` | Shared Boolean. Empty spans are disjoint. Disjoint fields may share an allocation. |
+| `readable(r)`, `writable(r)` | Universal permission for the designated access in this snapshot. Querying it neither performs the access nor supplies validity, initialization or ownership. |
+| `old(x)`, `final(x)` | Preserve ordinary mutable entry and prophecy semantics. Use a saved path for entry provenance. A prophecy supplies no permission to access the future now. |
+
+### Why restrict the syntax?
+
+For every admitted public formula C with local translation c, require
+`C iff (for every I, c(I))` for related families of states with common
+shared inputs. Right to left proves a goal. Left to right supplies a
+premise. A contract is used in both directions across the call.
+
+| Watch | p | q |
+| --- | --- | --- |
+| First | true | false |
+| Second | false | true |
+
+Both local disjunctions succeed, yet neither universal permission holds.
+Negating the universal p is true, yet assuming local negation at the first
+watch gives a contradiction. An implication with p as its guard fails in
+the same way. An existential pointer selected inside each watch can choose
+a different winner. These are logical counterexamples to a translation,
+independent of whether a concrete Rust execution realizes them.
+
+Conjunction commutes with universal checking. A shared test selects the same
+arm everywhere. Therefore a shared choice guarding a whole outcome is safe.
+Arbitrary Boolean operations on g remain available. See the [worked
+counterexamples](README.md#why-positivity-alone-is-insufficient).
 
 ## Span, extent and slice metadata
 
@@ -50,9 +135,9 @@ Keep access validity separate. Check `alo <= lo <= hi <= ahi` for an access to a
 
 For `s[i..j]`, prove `0 <= i <= j <= s.len()`. With element width `w`, the new endpoints are `s.lo + i*w` and `s.lo + j*w`. Preserve allocation and extent, set the length to `j - i` and apply the borrow's retag rule separately. Array unsizing supplies the array count and preserves the full byte interval. A plain saved `Span` lacks the count and stride. Resolve `.elems` on the typed observation or retain both explicitly in a saved typed view. An out-of-domain [element range](../../vstd/loans.rs#L147) is unspecified and supplies no bounds proof.
 
-Proposed contract fragments below use `base` and `n` for the entry observations `loans::span(s)` with its typed view and `s.len()`. These clauses supplement value, prophecy and monitor effects.
+These proposed fragments use `base` and `n` for the entry observations `loans::span(s)` with its typed view and `s.len()`. For mutable inputs s in exit clauses denotes the saved incoming path, written `old(s)` in the current supported contexts. These clauses supplement value, prophecy and monitor effects.
 
-```rust
+```text
 // subslice(s, i, j) -> r
 requires i <= j <= n,
 ensures
@@ -75,14 +160,14 @@ ensures
 
 ### Required regression pairs
 
-- Pass a nested subslice through a separate provider. Check the [four-element trace](src/06-verus/compiler.md#how-a-slice-keeps-its-allocation). Reject a result rebased to zero or an extent narrowed to its span.
+- Pass a nested subslice through a separate provider. Check the [four-element trace](README.md#tags-spans-and-allocation-extents). Reject a result rebased to zero or an extent narrowed to its span.
 - Split at zero, in the middle and at the end. Reject an index past the count even for zero-sized elements. Two empty byte intervals can represent different lengths.
 - Replace a stored slice with an equal-length slice from another allocation. Check that the new extent follows the replacement and reject the old origin.
 - Observe raw slice length without a read. Reject an out-of-bounds access even on a watch miss. Reject a nonempty byte access hidden by an inconsistent cached width.
 
 ## Proposed primitives
 
-Classify expressions before lowering. The [watch argument and counterexamples](src/06-verus/surface.md#which-formulas-survive-a-change-of-watch) determine which formulas can be reused as both goals and premises. The following is the Stage 2 target grammar. The [current checker](../../vir/src/loan_check/surface.rs) accepts a smaller fragment.
+Classify expressions before lowering. The [watch argument and counterexamples](README.md#why-positivity-alone-is-insufficient) determine which formulas can be reused as both goals and premises. The following is the Stage 2 target grammar. The [current checker](../../vir/src/loan_check/surface.rs) accepts a smaller fragment.
 
 | Class | Operations and composition |
 | --- | --- |
@@ -102,7 +187,7 @@ Use compiler-checked lifetime obligations as typed preconditions. Record tracked
 
 ## Write contracts by composition
 
-The snippets show proposed origin clauses only. Each belongs in a **joint** postcondition with the value, monitor and store effects for that path. Define a reusable clause alias `from(r,x)` as `below(tag(r), tag(x)) && span(r) == span(x)` for whole-referent returns. A field projection uses the selected subspan instead.
+The snippets show proposed origin clauses only. Each belongs in a **joint** postcondition with the value, monitor and store effects for that path. Define a reusable clause alias `from(r,x)` as `below_tags(tag(r), tag(x)) && span(r) == span(x)` for whole-referent returns. A field projection uses the selected subspan instead.
 
 | Provider | Origin clause |
 | --- | --- |
@@ -114,10 +199,66 @@ The snippets show proposed origin clauses only. Each belongs in a **joint** post
 
 For two sequential operations, the postcondition relates the input to the output through a common intermediate state. The provider must also prove that every first outcome satisfies the second precondition. For a conditional, guard each complete outcome by the saved branch decision. For a discarded result, hide the result and retain the state transition. Use local relational composition for intermediate monitor states and the public grammar for exported guarantees.
 
-## Implementation order and evidence
+## Worked entry requirement and transition
 
-1. Extend the VIR wrappers and projections through SST and solver translation. Test preservation of current, future, entry and tag observations, including nested references and both raw pointer kinds. Check that ordinary code retains its value semantics.
-2. Test the clause checker with the [two-watch counterexamples](src/06-verus/surface.md#try-two-watches), including aliases that hide the same invalid uses. Pair rejected local guards with accepted shared guards. Expose the tag projection and type-check the contract primitives. Prove provider clauses, serialize the checked formulas and instantiate them in a client with no provider source. Use the same contract for explicit and inferred clauses. Reject an incorrect origin even when values coincide.
-3. Exercise `identity`, `project` and both forwarding shapes without adding a shape-specific bridge. Then test both branches of `max_ref` including ties, both variants of `find`, stored pointer replacement, repeated calls, discarded effects and protector duration.
-4. For now, use paired positive and negative regression cases. Check actual coverage, generated operations and error sites. Include missing-metadata controls and compare supported execution schedules with Miri where available. Preserve unsupported cases as visible gaps.
-5. Later, define semantics for the relevant VIR and SST fragments in Lean, encode Tree Borrows there and instantiate or port the generic reduction and modular proofs. Establish event extraction and lowering correspondence explicitly. The current [Lean results](MODULAR-LOANS.md) concern supplied actions. Passing regressions provide evidence without proving that correspondence.
+The first extension should support a named direct reader.
+
+```text
+fn read(p: &u32) -> (v: u32)
+    requires loans::readable(p),
+    ensures v == *p,
+```
+
+The caller checks readability before the entry retag. The provider must
+still prove that the retag is legal, that it may read the new protected path
+and that its release is safe. A scalar result needs no returned path. It
+still needs the implicit effects. The absence of an explicit transition
+requests inference or a sound abstraction. It cannot imply identity.
+
+For `touch(x,y,b)` in the [discarded-result fixture](../../rust_verify_test/tests/loans/fixtures/interactions/watch_y.rs),
+write the following relation under a fixed I. A and B name the protected
+paths and R the prepared result. Each event includes its guard and update.
+Entry and exit are read-only. The symbols are relational notation, with
+local witnesses hidden from the caller.
+
+```text
+exists A, B, M1, M2, M3, M4, M5.
+    Enter(x, A, M, M1) && Enter(y, B, M1, M2)
+ && Read(B, M2, M3)
+ && (if b then Write(B, M3, M4) else M4 == M3)
+ && ReturnFrom(A, R, M4, M5)
+ && ReleaseFrame([A,B], M5, N)
+```
+
+Here `Enter`, `ReturnFrom` and `ReleaseFrame` abbreviate compositions of
+primitives. Expand release to all end accesses followed by all unprotections.
+The provider separately proves admission at each prefix. If it could drop
+a failing branch by making its relation false, it could certify unsafe code.
+The saved b controls the store, output value and histories together. Any
+choice visible through R or the store belongs to the shared outcome. Only
+its projection and private intermediate states can vary with I.
+
+### Fresh storage and frames
+
+A fresh-result clause binds the allocation identity and transferred rights
+once in the shared outcome. Its per-watch relation initializes the root.
+A disposal clause consumes the matching rights, checks active protectors
+and ends affected loans. See [heap lifetimes](README.md#what-a-function-that-frees-memory-must-prove).
+For a conditional free the same guard controls both ownership and liveness.
+An unchanged byte, an unwritten byte and a preserved loan are three different
+promises. State the one the client needs and discharge its own proof as in
+[pointwise framing](POINTWISE-FRAMING.md).
+
+### Diagnostics and extensions
+
+Report an invalid guard at the first connective or helper that changes the
+expression class. Show the originating observation as a secondary span.
+Report a false guarantee at the provider return and a missing premise at
+the invocation. Distinguish insufficient metadata, unsupported syntax and
+an actual failed permission check. Never recommend assuming the missing fact.
+
+Stage 3 will abstract over this same relation through callable contracts.
+At a join, guard complete outcomes by a shared selector when one is known.
+Otherwise require both admissions and allow either complete outcome. This
+union is a relation inside the contract. It does not legalize disjoining
+universal permission clauses. Keep any residual under its original binder.

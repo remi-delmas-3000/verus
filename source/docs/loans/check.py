@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-"""Replay the book's examples. See src/appendix/reproduce.md for prerequisites."""
+"""Check the design document, examples and loan monitor models. See README.md."""
 import argparse
 import json
 import os
 import re
 import subprocess
 import tempfile
-from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from book_source import ROOT, outline
+ROOT = Path(__file__).resolve().parent
 
 SOURCE_DIR = ROOT.parents[1]
 FIXTURES = SOURCE_DIR / "rust_verify_test" / "tests" / "loans" / "fixtures"
 EXAMPLES = ROOT / "examples"
-BOOK = ROOT / "book"
 
 
 def require(ok, message):
@@ -32,44 +30,14 @@ def run(*cmd, cwd=SOURCE_DIR, env=None, fails=False):
     return result
 
 
-class Page(HTMLParser):
-    def __init__(self, file):
-        super().__init__()
-        self.ids = set()
-        self.links = set()
-        html = file.read_text(encoding="utf-8")
-        require("{{#include" not in html, f"{file}: unresolved include")
-        self.feed(html)
-        self.close()
-
-    def handle_starttag(self, tag, attrs):
-        for name, value in attrs:
-            if name == "id":
-                self.ids.add(value)
-            if name in ("href", "src") and value:
-                self.links.add(value)
-
-
-def check_book(tmp):
-    chapters = outline()
-    run("mdbook", "build", ROOT)
-    paths = [BOOK / (c.key + ".html") for c in chapters]
-    paths += [BOOK / "index.html", BOOK / "print.html", BOOK / "toc.html"]
-    pages = {path: Page(path) for path in paths}
-    checked = 0
-    for file, page in pages.items():
-        for link in page.links:
+def check_examples(tmp):
+    for doc in sorted(ROOT.glob("*.md")):
+        links = re.findall(r"\]\(([^)]+)\)", doc.read_text(encoding="utf-8"))
+        for link in links:
             url = urlsplit(link)
-            if url.scheme or url.netloc:
-                continue
-            path = (file.parent / unquote(url.path)).resolve() if url.path else file
-            require(path.is_file(), f"{file.name}: missing local link {link}")
-            if url.fragment:
-                require(path in pages and unquote(url.fragment) in pages[path].ids,
-                        f"{file.name}: missing anchor {link}")
-            checked += 1
-    print(f"Book: {len(chapters)} entries, {checked} local links and assets", flush=True)
-    run("mdbook", "test", ROOT)
+            if not url.scheme and url.path:
+                require((ROOT / unquote(url.path)).is_file(), f"Missing local link {link}")
+        run("rustdoc", "--edition=2021", "--test", doc, cwd=tmp)
     rustc = ["rustc", "--edition=2021", "--out-dir", tmp]
     run(*rustc, EXAMPLES / "two_phase.rs")
     run(tmp / "two_phase")
@@ -189,8 +157,8 @@ def check_miri():
 def check_verus(tmp):
     verus = SOURCE_DIR / "target-verus" / "debug" / "verus"
     local, shared = "local_frame_instrumented", "shared_scalar_return_instrumented"
-    pending, gap = "returned_reference_needs_lowering", "missing_call_contract"
-    reader = {"reader": local, "lifetime_translator": pending}
+    pending = "returned_reference_needs_lowering"
+    reader = {"reader": local, "lifetime_translator": "shared_projection_instrumented"}
     pointer = {"first": shared, "read": local}
     flags = {"A": [], "B": ["--check-loans", "--no-lifetime"]}
     flags["C"] = flags["B"] + ["--loan-pointer-control"]
@@ -228,7 +196,7 @@ def check_verus(tmp):
     require("deallocation must be permitted" in diagnostic, diagnostic)
     probe("acceptance/apply_opaque_v2", "B", 5,
           {"first": shared, "second_static": "shared_static_return_instrumented",
-           "apply": "shared_frame_body_instrumented", "uses": gap})
+           "apply": "shared_frame_body_instrumented", "uses": local})
     probe("dropped_bounds/exec_lender_live", "B", 2, reader)
     probe("dropped_bounds/exec_lender_written", "B",
           ("read must be permitted", "18:5"), reader)
@@ -237,8 +205,10 @@ def check_verus(tmp):
     probe("dropped_bounds/moved_lender_direct", "B",
           ("tracked borrow retained by `a` must still be live", "13:24"),
           {"write_through": "no_local_owner_selected"})
-    probe("composed/protector_end", "B", 5, {"keep": pending, "keep_write": pending,
-          "ok_write_after_return": gap, "ub_write_during_call": gap})
+    probe("composed/protector_end", "B",
+          ("the caller must establish the protected arguments and ordered accesses", "44:13"),
+          {"keep": "parameter_return_instrumented", "keep_write": "parameter_return_instrumented",
+           "ok_write_after_return": local, "ub_write_during_call": local})
     probe("composed/two_phase", "B", ("the call must establish the protected mutable argument",
           "55:5"), {"ub_active_receiver": local})
 
@@ -248,17 +218,17 @@ def check_verus(tmp):
         ("callables", "wrong_pre", "apply_once(p, 5)", "apply_once(p, 1000)",
          "A", ("precondition not satisfied", "28:13")),
         ("read_loop", "negation", "i <= 2, readable(r)", "i <= 2, !readable(r)",
-         "B", ("positive conjuncts", "14:28")),
+         "B", ("loan clauses require conjunction or a shared guard", "14:28")),
         ("read_loop", "publish", "span(r) == span(x)", "readable(r)",
-         "B", ("this public postcondition supports span observations", "6:13")),
+         "B", 3),
     ]
     for base, name, before, after, mode, expected in controls:
         source = (EXAMPLES / (base + ".rs")).read_text(encoding="utf-8")
-        require(source.count(before) == 1, f"Update negative control {name}")
+        require(source.count(before) == 1, f"Update control {name}")
         file = tmp / (name + ".rs")
         file.write_text(source.replace(before, after), encoding="utf-8")
-        probe(name, mode, expected, file=file)
-    print("Verus: 14 probes and 4 negative controls matched the recorded baseline", flush=True)
+        probe(name, mode, expected, {"read": local, "forward": shared} if name == "publish" else None, file=file)
+    print("Verus: 14 probes, 3 negative controls and 1 positive control passed", flush=True)
 
 
 def main():
@@ -266,12 +236,12 @@ def main():
     parser.add_argument("--lean", action="store_true", help="check Lean files and axiom reports")
     parser.add_argument("--miri", action="store_true", help="replay Tree Borrows schedules")
     parser.add_argument("--verus", action="store_true", help="check the fork's focused probes")
-    parser.add_argument("--all", action="store_true", help="combine all checks, including the book")
+    parser.add_argument("--all", action="store_true", help="run document, example, Lean, Miri and Verus checks")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         if args.all or not (args.lean or args.miri or args.verus):
-            check_book(tmp)
+            check_examples(tmp)
         if args.all or args.lean:
             check_lean(tmp)
         if args.all or args.miri:

@@ -12,7 +12,7 @@ since the checkpoint?” The central question is which properties of a
 whole execution can be recovered from these local proofs.
 
 The accompanying [Lean development](lean/Pointwise.lean) establishes
-sufficient conditions for finite event traces. The [walkthrough](WALKTHROUGH.md)
+sufficient conditions for finite event traces. The [Verus guide](README.md)
 applies the idea to a proposed Rust verifier. This note states the
 mathematical relationship independently of that implementation. It makes
 no priority claim about the technique.
@@ -212,9 +212,56 @@ this call”. Start a fresh observation interval or use an event counter.
 Comparing an already set bit before and after a call cannot establish
 that the call performed no new write.
 
+### Replacing an explicit or implicit dynamic frame
+
+Consider `bump(a, i)`, which increments one cell of a mutable array. The caller
+knows that `a[j] == 7` and that i and j are distinct valid indices. What
+allows it to keep that fact across the call? Assume ordinary initialized
+storage, disjoint element representations, a stable array base and length,
+and no other interference. Include everything done by callees in the proof.
+
+| Approach | What the provider establishes | How the caller keeps the fact |
+| --- | --- | --- |
+| Explicit dynamic frame | A modifies set computed from the entry state bounds the writes. Here it contains the bytes of element i. | Prove that the bytes of j are outside that set. |
+| Implicit dynamic frame | The contract describes the permissions needed for i. Its accessible footprint follows from the permissions. | Keep the disjoint permission and valid assertion for j across the call, under the logic's framing rule. |
+| Demonic pointwise monitor | For arbitrary w outside the bytes of i, the call leaves the observed byte unchanged. | Instantiate the guarantee at every byte of j and reconstruct the same value. |
+
+Derive the third row directly. Save the incoming array pointer and index. Let
+R be their selected byte interval in the original allocation. For one
+arbitrary w, start an independent write bit at false. Instrument every
+write, including writes through aliases and callbacks. Prove the following
+for all admitted executions.
+
+```text
+w outside R  implies  seen_at_exit(w) = false
+w outside R  implies  byte_at_exit(w) = byte_at_entry(w)
+```
+
+For this derivation assume that the block stays live and all changes to its
+bytes are represented by write events. The first line then suffices for
+the second. A value-only contract can prove the second directly even if a
+temporary store was restored. If j is reached through an alias, prove
+disjointness in allocation coordinates. Different variable names prove
+nothing. If the buffer can be freed and reallocated, also watch identity
+and lifetime. If j is read through a loan, separately prove permission for
+that later read.
+
+This construction can replace a separate modifies set for that preservation
+proof. The provider can even describe conditional writes by a relation on
+the saved inputs and each observation without materializing a set. We can
+recover the semantic may-write set afterwards as above. To justify a
+read footprint, record reads too. A write observer alone cannot establish
+which inputs a result depends on.
+
+The comparison concerns the framing obligation. Exclusive ownership,
+permission transfer, interference and the validity of the memory encoding
+still require rules of their own. The Lean development proves projection,
+history and preservation lemmas for the supplied machines. Full translations
+of explicit and implicit dynamic-frame logics would require further proofs.
+
 ## 6. Composing specifications
 
-The follow-up [Does one demonic watch suffice across a call?](MODULAR-LOANS.md)
+The follow-up [Does one demonic watch suffice across a call?](lean/ModularLoans.lean)
 models callers that branch on a result. It gives the exact condition under
 which checking one watch agrees with conjoining all instances of a call
 contract for every pointwise continuation. It also separates that question
@@ -331,11 +378,11 @@ one index does not guarantee a cheaper implementation.
 A chosen protector can tell us why a sibling loan is disabled on
 return. An observer following a different protector can miss that effect.
 The exact per-index commutation hypothesis must therefore **not** be
-assumed for the existing monitor. The [modular model](MODULAR-LOANS.md)
-allows an invariant on the entire family of watches. The new
+assumed for the existing monitor. The [modular model](lean/ModularLoans.lean)
+allows an invariant on the entire family of watches. The
 [protector proof](lean/Protectors.lean) uses that freedom to keep a
 witness even when other watches skip a release. It treats supplied
-events for ordinary bytes. [Chapter 16](src/03-mathematical-foundations/reduction.md)
+events for ordinary bytes. [The release argument](README.md#why-a-missed-release-does-not-defeat-the-proof)
 explains which steps remain between that result and the native checker.
 The validity of Verus's value abstraction and unrestricted safe Rust
 client compatibility are separate questions.
