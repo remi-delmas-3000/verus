@@ -41,6 +41,7 @@ For the earlier account starting with the compiler issue, read the
 | --- | --- |
 | Which contracts can I write today, and how should failures be explained? | [Current syntax, proposed refinements and diagnostic examples](CONTRACTS-AND-DIAGNOSTICS.md) |
 | What does the code actually prove? | [FPC and DLM implementation audit](FPC-DLM-AUDIT.md) |
+| Where did the last regression review leave off? | [Stage 2 handover](HANDOVER.md) and [36 expected versus actual results](REGRESSION-STATUS.md) |
 | What should we implement next? | [Stage 2 direct-call milestones](ROADMAP.md) |
 | What is deferred to Stage 3? | [Higher-order work register](NIGHTSHIFT.md) |
 | When does monitoring a single observation suffice? | [Pointwise framing](POINTWISE-FRAMING.md) and [Lean proofs](lean/Pointwise.lean) |
