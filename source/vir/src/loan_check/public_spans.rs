@@ -45,7 +45,7 @@ fn reference(t: &Typ) -> bool {
     shared(t).is_some() || matches!(&**t, TypX::MutRef(_))
 }
 
-fn referent<'a>(
+pub(super) fn referent<'a>(
     e: &'a Expr,
     target: &Typ,
     input: &VarIdent,

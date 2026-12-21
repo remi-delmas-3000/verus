@@ -1935,7 +1935,15 @@ pub struct LoanFlow {
 }
 
 #[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone)]
+pub enum LoanSharedReturn {
+    Argument,
+    ArgumentOrStatic,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone)]
 pub struct LoanCallableContract {
+    /// Declared postcondition, never evidence for an inferred effect.
+    pub shared_return: Option<LoanSharedReturn>,
     /// Indices with an explicit shared_callback requirement.
     pub arguments: Vec<usize>,
     pub result: bool,

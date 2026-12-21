@@ -10,13 +10,18 @@ use std::sync::LazyLock;
 
 static CALLBACK: LazyLock<Fun> =
     LazyLock::new(|| crate::fun!(CrateId::Vstd => "loans"; "shared_callback"));
+static ARGUMENT: LazyLock<Fun> =
+    LazyLock::new(|| crate::fun!(CrateId::Vstd => "loans"; "returns_argument"));
+static ARGUMENT_OR_STATIC: LazyLock<Fun> =
+    LazyLock::new(|| crate::fun!(CrateId::Vstd => "loans"; "returns_argument_or_static"));
 static PRESERVES: LazyLock<Fun> =
     LazyLock::new(|| crate::fun!(CrateId::Vstd => "loans"; "preserves_monitor"));
 
 pub(super) fn observation(e: &Expr) -> bool {
     match &e.x {
         ExprX::Call { target: CallTarget::Fun(_, name, ..), .. } | ExprX::ExecFnByName(name) =>
-            name == &*CALLBACK || name == &*PRESERVES,
+            name == &*CALLBACK || name == &*PRESERVES
+                || name == &*ARGUMENT || name == &*ARGUMENT_OR_STATIC,
         _ => false,
     }
 }
@@ -52,7 +57,26 @@ fn take_clause(
         take_clause(f, a, post, out, contract)?;
         take_clause(f, b, post, out, contract)?;
     } else if let ExprX::Call { target: CallTarget::Fun(_, name, ..), args, .. } = &e.x {
-        if name == &*PRESERVES && post && args.is_empty() {
+        if name == &*ARGUMENT || name == &*ARGUMENT_OR_STATIC {
+            let valid = if let ([result, input], [param]) = (args.as_slice(), f.x.params.as_slice())
+                && let TypX::Decorate(TypDecoration::Ref, _, t) = &*param.x.typ
+            {
+                let r = &f.x.inner_ret.x.name;
+                let x = &param.x.name;
+                post && f.x.body.is_some() && !f.x.attrs.is_external_body
+                    && public_spans::referent(result, t, x, r) == Some(r)
+                    && public_spans::referent(input, t, x, r) == Some(x)
+            } else { false };
+            if !valid || contract.shared_return.is_some() {
+                return Err(error(&e.span,
+                    "use a single returns_argument(result, input) or returns_argument_or_static(result, input) postcondition on a checked provider with one shared input"));
+            }
+            contract.shared_return = Some(if name == &*ARGUMENT {
+                LoanSharedReturn::Argument
+            } else {
+                LoanSharedReturn::ArgumentOrStatic
+            });
+        } else if name == &*PRESERVES && post && args.is_empty() {
             contract.preserves = true;
         } else if name == &*CALLBACK && let [arg] = args.as_slice() && let Some(v) = local(arg) {
             let sig = f.x.attrs.loan_signature.as_ref().ok_or_else(bad)?;
@@ -79,7 +103,7 @@ pub(super) fn extract(f: &mut Function) -> Result<(), VirErr> {
     if !matches!(f.x.kind, FunctionKind::Static) || f.x.mode != Mode::Exec {
         return Err(error(&f.span, "a callback loan contract needs an executable free function"));
     }
-    let mut contract = LoanCallableContract { arguments: vec![], result: false, preserves: false };
+    let mut contract = LoanCallableContract { shared_return: None, arguments: vec![], result: false, preserves: false };
     let (mut require, mut ensure) = (Vec::new(), Vec::new());
     for e in f.x.require.iter() { take_clause(f, e, false, &mut require, &mut contract)?; }
     for e in f.x.ensure.0.iter() { take_clause(f, e, true, &mut ensure, &mut contract)?; }
@@ -118,6 +142,30 @@ pub(super) fn validate(f: &Function, model: &physical::Model) -> Result<(), VirE
             "shared_callback(result) describes the returned pointer. The external getter also needs a monitor effect such as preserves_monitor()"));
     }
     Ok(())
+}
+
+/// Use the independently instrumented body, never the declared origin, to
+/// instantiate exactly the same joint effect used for pointer conversions.
+pub(super) fn return_refinement(
+    f: &Function, status: &PhysicalCoverage, model: &physical::Model,
+) -> Result<Option<Expr>, VirErr> {
+    let Some(contract) = f.x.attrs.loan_signature.as_ref()
+        .and_then(|s| s.callable.as_ref()).and_then(|c| c.shared_return.as_ref())
+    else { return Ok(None) };
+    let unsupported = || error(&f.span,
+        "loan check: the provider must establish a shared argument or immutable static return effect of known width");
+    let width = model.pointer_interface(&f.x.params[0].x.typ, &f.x.outer_ret.x.typ)
+        .ok_or_else(unsupported)?;
+    let effect = status.scalar_effect().ok_or_else(unsupported)?;
+    let proof = model.interface_refinement(&f.span, &effect, width).ok_or_else(unsupported)?;
+    if matches!(contract, LoanSharedReturn::Argument)
+        && !matches!(effect.access, ScalarLoanAccess::SharedReturnCopy
+            | ScalarLoanAccess::GenericArgumentReturn { mutable: false, .. })
+    {
+        return Err(error(&f.span,
+            "loan check: returns_argument requires the input origin, but this provider returns an immutable static"));
+    }
+    Ok(Some(proof))
 }
 
 pub(super) fn check_body(

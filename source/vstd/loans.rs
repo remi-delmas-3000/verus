@@ -96,6 +96,15 @@ pub uninterp spec fn preserves_monitor() -> bool;
 /// callable's requires and ensures predicates.
 pub uninterp spec fn shared_callback<F>(callback: F) -> bool;
 
+/// Provider postconditions for the two certified shared callback effects.
+/// These clauses must name the actual result and the sole shared input.
+/// They constrain the whole return effect, independently of value equality.
+pub uninterp spec fn returns_argument<T>(result: &T, input: &T) -> bool;
+
+/// Admit either forwarding the input or returning an immutable static.
+/// A single choice determines both the outgoing monitor and the result tag.
+pub uninterp spec fn returns_argument_or_static<T>(result: &T, input: &T) -> bool;
+
 /// The compiler resolves this observation against the reference's shadow tag.
 pub uninterp spec fn span<T: ?Sized>(r: &T) -> Span;
 

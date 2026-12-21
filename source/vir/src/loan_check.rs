@@ -905,13 +905,21 @@ fn instrument_body(
 /// rejected. The premises of the general vstd theorem are closed formulas
 /// and hold or fail independently of the body's own coverage.
 fn refine_escaping(
+    f: &Function,
+    status: &PhysicalCoverage,
     body: &Expr,
     checked: Option<&fn_pointer::Checked>,
     model: &physical::Model,
 ) -> Result<Expr, VirErr> {
-    let Some(checked) = checked else { return Ok(body.clone()) };
     let mut stmts = Vec::new();
-    for (_, target, span, typ) in &checked.escaping {
+    let mut require_refinement = |span: &Span, expr: Expr, message: String| {
+        let check = ExprX::AssertAssume { is_assume: false, expr, msg: Some(error(span, message)) };
+        stmts.push(Spanned::new(span.clone(), StmtX::Expr(SpannedTyped::new(span, &unit_typ(), check))));
+    };
+    if let Some(proof) = callable::return_refinement(f, status, model)? {
+        require_refinement(&f.span, proof, "loan check: the provider must refine the declared shared return contract".into());
+    }
+    for (_, target, span, typ) in checked.into_iter().flat_map(|c| &c.escaping) {
         let Some(width) = model.handle_interface(typ) else { continue };
         let name = crate::ast_util::fun_as_friendly_rust_name(target);
         let Some(effect) = model.effects.get(target) else {
@@ -922,16 +930,8 @@ fn refine_escaping(
             return Err(error(span, format!(
                 "loan check: the proved loan effect of `{name}` is not admitted by the callback interface of this pointer type")));
         };
-        stmts.push(Spanned::new(span.clone(), StmtX::Expr(SpannedTyped::new(
-            span,
-            &Arc::new(TypX::Datatype(Dt::Tuple(0), Arc::new(vec![]), Arc::new(vec![]))),
-            ExprX::AssertAssume {
-                is_assume: false,
-                expr: obligation,
-                msg: Some(error(span, format!(
-                    "loan check: the conversion of `{name}` must refine the callback interface of the pointer type"))),
-            },
-        ))));
+        require_refinement(span, obligation, format!(
+            "loan check: the conversion of `{name}` must refine the callback interface of the pointer type"));
     }
     if stmts.is_empty() {
         return Ok(body.clone());
@@ -1109,6 +1109,10 @@ pub fn instrument(
                         .or_else(|| checked.inherited.get(&call.id).map(|(t, i)| (t, *i))) {
                         if !model.effects.get(target).is_some_and(|e| {
                             e.parameter == origin && e.access.returns_reference()
+                                // A static or a pointer loaded from a slot does not
+                                // establish ancestry from the parameter itself.
+                                && !matches!(e.access, ScalarLoanAccess::SharedReturnStatic(_)
+                                    | ScalarLoanAccess::SharedReturnStored(_))
                                 && (!checked.bounded.contains(&call.id)
                                     || matches!(e.access, ScalarLoanAccess::SharedProjection { .. }))
                         }) {
@@ -1129,7 +1133,7 @@ pub fn instrument(
                     .secondary_label(coercion, "the coercion drops the bound here"));
             }
             let body = lowering.restore(&body)?;
-            let body = refine_escaping(&body, pointer_checks.get(&f.x.name), &model)?;
+            let body = refine_escaping(f, &status, &body, pointer_checks.get(&f.x.name), &model)?;
             let mut sites = pointer_checks.get(&f.x.name).map(|c| c.sites.clone()).unwrap_or_default();
             callable::check_body(f, &body, &status, &model, &mut sites)?;
             if !sites.is_empty() {
