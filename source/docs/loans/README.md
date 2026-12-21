@@ -1,5 +1,7 @@
 # Loan checker design notes (experimental feature)
 
+**Implementation priority.** [Stage 2 of the roadmap](ROADMAP.md) focuses on modular verification of direct calls in Verus. The function-pointer design below belongs to Stage 3.
+
 ## Verifying Rust Aliasing and Higher-Order Functions through Demonic Loan Monitoring
 
 **Ten-page overview.** [Demonic loan monitoring and function-pointer contracts in Verus](latex/dlm-fpc-brief.tex) follows one rustc #25860 program from the lost lifetime to the failed read. Run `python3 docs/loans/pdf.py --brief` from `verus/source/` to typeset it as `docs/loans/print/dlm-fpc-brief.pdf`. The short edition only needs Python and XeLaTeX.
@@ -39,7 +41,8 @@ For the earlier account starting with the compiler issue, read the
 | --- | --- |
 | Which contracts can I write today, and how should failures be explained? | [Current syntax, proposed refinements and diagnostic examples](CONTRACTS-AND-DIAGNOSTICS.md) |
 | What does the code actually prove? | [FPC and DLM implementation audit](FPC-DLM-AUDIT.md) |
-| What should the next development shift deliver? | [Nightshift goal and requirement register](NIGHTSHIFT.md) |
+| What should we implement next? | [Stage 2 direct-call milestones](ROADMAP.md) |
+| What is deferred to Stage 3? | [Higher-order work register](NIGHTSHIFT.md) |
 | When does monitoring a single observation suffice? | [Pointwise framing](POINTWISE-FRAMING.md) and [Lean proofs](lean/Pointwise.lean) |
 | Does one watch give the same verdict across a function call? | [Modular loan monitoring](MODULAR-LOANS.md) and [Lean proofs and counterexamples](lean/ModularLoans.lean) |
 | What if a watch misses a protector release? | [The two-byte experiment](src/02-demonic-monitoring/release.md), [the reduction](src/03-mathematical-foundations/reduction.md) and [its Lean proof](lean/Protectors.lean) |

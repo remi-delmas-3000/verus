@@ -1,5 +1,57 @@
 # Loan checking for Verus: instrumentation design
 
+**Implementation priority.** [Stage 2 of the roadmap](ROADMAP.md) focuses on modular verification of direct calls in Verus. The function-pointer design below belongs to Stage 3.
+
+## Why an applier needs a polymorphic contract
+
+The hard part of adding function-pointer contracts to Verus shows up in a one-line function.
+
+```rust
+fn apply<'a>(f: fn(&u32) -> &u32, x: &'a u32) -> &'a u32 {
+    f(x)
+}
+```
+
+One callback returns x. Another returns a reference to an immutable static. Both have the same Rust type, and both might return a reference to the value 7. Yet a later write to x can invalidate the first result while leaving the second untouched. How can we verify `apply` once and still let its callers use that distinction?
+
+**The contract of the applier must be polymorphic in the callback's contract to preserve that precision.** Verify `apply` once for an abstract contract K. At each call site, instantiate K with the contract carried by the actual function pointer. If the caller selected the pointer conditionally, K can retain the saved selector. A fixed contract allowing either origin is sound for these two callbacks, but loses the information needed to justify the write in the static case.
+
+K includes the callback's lifetime and permission requirements, its value guarantees, and the joint effect on the loan monitor, protectors and returned tag. The wrapper also performs operations of its own. Its contract describes their composition in execution order.
+
+```text
+apply(K) = enter apply  ;  invoke f under K  ;  return from apply
+```
+
+For each fixed watch, entry must establish K's preconditions after any argument retags and protector creation. Every outcome K permits must then support the wrapper's remaining operations, including protector release and delivery of the result. Thread the same watch and the evolving monitor through all three steps. This is why forwarding the ordinary value postcondition alone is insufficient.
+
+## The contract travels with the function pointer
+
+**Design rule (requirements 1, 2, 6–10 and 23).** A function pointer carries a logical callable contract through coercions, assignments, storage, arguments and returns. Verus tracks this information in the proof. The runtime pointer representation stays unchanged. Specialized callback rules implement the same `call_requires` and `call_ensures` semantics as other callables. A specialized rule must justify every guarantee it supplies to a caller.
+
+**At each assignment, first ask whether the destination already imposes a contract.** A Rust function signature alone can leave the logical contract open.
+
+| Situation | Compiler obligation |
+|---|---|
+| Destination open to inference | Propagate the source contract with the value. For a function item, start with its proved contract. Map binders and actual paths, retaining any undischarged lifetime requirements as typed call preconditions. |
+| Destination already constrained | Prove that the source refines the destination. This includes an annotated slot, a formal parameter or return interface, and an unrestricted boundary with a required default contract. |
+| Different values reach the same use | Merge the incoming contracts as described below, or check each incoming value against a supplied annotation. |
+| Invocation | Instantiate the carried contract and prove all requirements for this call before using its guarantees. Repeat at every invocation, including calls whose result is discarded. |
+
+For a source S and destination D, prove `Pre_D ⇒ Pre_S` and `Pre_D ∧ Post_S ⇒ Post_D` under the same binder substitution, input and watch. An inferred local may carry a different contract after reassignment. A declared storage contract applies to every write. Reject a conversion if a required condition can neither be proved nor carried across the boundary.
+
+**At a join, preserve the choice made when the pointer was selected.** For `f = if c { a } else { b }`, let k be the saved value of c. With both contracts expressed over the same inputs and outputs, use
+
+```text
+Pre_f  = (k ⇒ Pre_a) ∧ (¬k ⇒ Pre_b)
+Post_f = (k ∧ Post_a) ∨ (¬k ∧ Post_b)
+```
+
+When the choice is genuinely unknown, a conservative contract is `Pre_a ∧ Pre_b` and `Post_a ∨ Post_b`. Each disjunct constrains a whole outcome, including the ordinary result, its proved origin, the outgoing monitor, stores and tracked resources. Discarding a result leaves its effects in force. A lifetime condition alone cannot establish origin. If inference cannot represent the join, request a common contract and check both incoming assignments against it.
+
+If a required effect is unavailable, report incomplete loan verification.
+
+## Scope and history
+
 > This is a copy of a development note of the experimental loan checker
 > (`--check-loans`); [README.md](README.md) lists the notes in this folder. Paths that
 > start with `evidence/` name files of the measurement archive that produced the recorded
@@ -1173,7 +1225,7 @@ Rules:
 
 ### Function-pointer coercions (rule FP)
 
-**Historical prototype.** FP1–FP8 describe the experiment (then uncommitted, now on branch `loan-checker-fnptr-wip`) based on upstream `3c691b2`, our loan checker and the function-pointer port from Michael Tautschnig's branch. The December 18 audit below retracts the FP5/FP7 origin inference. Use the pointer-carried design and the 25 FPC/DLM requirements to implement and review new work. [Requirements](FPC-DLM-REQUIREMENTS.md) · [Writeup for the branch author](FNPTR-COERCION-25860.md) · Runs before FP (`evidence/tbmon/runs/2026-12-17-fnptr-hole/summary.txt`) · Runs with FP (`evidence/tbmon/runs/2026-12-17-fnptr-fp/summary.txt`)
+**Historical prototype.** FP1–FP8 describe the experiment (then uncommitted, now on branch `loan-checker-fnptr-wip`) based on upstream `3c691b2`, our loan checker and the function-pointer port from Michael Tautschnig's branch. The December 18 audit below retracts the FP5/FP7 origin inference. Use the [pointer-carried design](#the-contract-travels-with-the-function-pointer) and the 25 FPC/DLM requirements to implement and review new work. [Requirements](FPC-DLM-REQUIREMENTS.md) · [Writeup for the branch author](FNPTR-COERCION-25860.md) · Runs before FP (`evidence/tbmon/runs/2026-12-17-fnptr-hole/summary.txt`) · Runs with FP (`evidence/tbmon/runs/2026-12-17-fnptr-fp/summary.txt`)
 
 Upstream Verus at `3c691b2` rejects the coercion of a function item to a function pointer ("does not currently support casting a pointer"). A program that needs the rust#25860 lifetime extension must place the coercion behind `external_body`. The liability for the resulting contract then lies with the person who writes the annotation. Commits `3a4c236b` and `0bc472f9` of the branch model `fn(A) -> R` as `&dyn Fn(A) -> R`, lower the coercion to `ToDyn` and delegate lifetime checking to rustc. Both commits are ported onto our checkout. The ported `dyn_fn_unit_supported` test only lacked `use vstd::prelude::*`. With FP1 to FP8 the worktree passes `fn_pointers` 5 of 5, `traits_dyn` 56 of 56, `safe_api` 35 of 35 and `closures` 12 of 12 (run of December 18).
 

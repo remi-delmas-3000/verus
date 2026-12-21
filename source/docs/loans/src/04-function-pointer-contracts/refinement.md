@@ -13,6 +13,19 @@ the assignment is a [function-item coercion](https://doc.rust-lang.org/reference
 A later caller may know only the destination type and its promised
 contract. Which guarantees can survive this change of interface?
 
+## When does assignment require a proof?
+
+An assignment to a local whose contract is inferred carries the source
+contract forward. Even when the Rust signature stays the same, the proof
+can retain a lifetime requirement, a result origin and a monitor effect.
+If the destination already requires a contract, each assignment must
+prove refinement. The same rule applies to arguments, returns and stores.
+
+For example, suppose we copy f into g and then call g twice. The copy
+preserves the contract. Each call must establish its own precondition
+using the state at that call. If a wrapper forwards g, the wrapper can
+be verified once with g's contract as a parameter.
+
 ## Check the two implications
 
 Write K for the provider's checked contract and C for the destination
@@ -75,10 +88,16 @@ A weak union of the two contracts admits a countermodel in which
 `(c ∧ Post_first) ∨ (!c ∧ Post_static)`, with c taken at selection time.
 If c later changes, use a saved selector.
 
-**Implemented scope.** The traced join in `rules/v06_join_correlated.rs`
-keeps the tag and monitor paired but loses this selector. Mode B fails
-to prove the last read. A closed set of targets can be complete and
-still lose a useful correlation.
+Guard the entry conditions with the same saved selector. If the choice
+is unknown, require both preconditions and admit either whole outcome.
+If inference cannot represent the join, ask for a common contract and
+prove that each incoming pointer refines it.
+
+**Regression check.** In `rules/v06_join_correlated.rs`, mode B verifies
+the direct call above. With `--cfg write_lender`, the write happens when
+the result comes from x and the last read fails. To test forwarding,
+repeat both cases through a wrapper that promises to preserve the
+callback contract. Check loan coverage in the wrapper and its caller.
 
 ## What has to move with a pointer?
 

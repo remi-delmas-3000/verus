@@ -1,5 +1,7 @@
 # Nightshift goal · finish the Verus loan checker
 
+> **Deferred to Stage 3.** This brief records the higher-order work. The [three-stage roadmap](ROADMAP.md) sets the current implementation priority to modular verification of direct calls.
+
 Work in the local `verus` checkout on `loan-checker-fnptr-wip`. Start from
 the actual working tree, including uncommitted design and test files. The
 measured baseline is `626abfcc4`. Use `verus/source/` for the paths below.

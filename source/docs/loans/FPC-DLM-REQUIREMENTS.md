@@ -29,6 +29,8 @@ Function-pointer contracts (FPC) say when an indirect call is allowed and what i
 
 ## Coercions and higher-order code
 
+[Assignment and join rules](IMPLEMENTATION-DESIGN.md#the-contract-travels-with-the-function-pointer) explain when to propagate the pointer's contract, when to prove refinement and how to preserve the selected outcome through a wrapper.
+
 6. **Prove every contract conversion.** At a coercion to interface `C`, check a proof-only wrapper with exactly `C`'s binders and precondition. Its body invokes the target using the target's checked contract `K`. For all legal substitutions, watches and states, `Pre_C => Pre_K` and `Pre_C && Post_K => Post_C`, after mapping the actual arguments and outcomes. Include effects, safety obligations and all supported exits. The proof adds no runtime adapter or fictitious borrow events. An existing proof may be reused for identical obligations.
 
 7. **Account for residual lifetime conditions.** Compare the requirements of the target with what the destination guarantees. Discharge the requirements at conversion or express the remainder as typed preconditions over the pointer's call binders and captured regions. Carry those preconditions with the pointer value. At every indirect call, instantiate the binders and prove the call's conditions before assuming its postcondition. Include repeated calls and calls whose result is discarded. Account for the uses or escape of the returned reference. A residual that cannot be justified or represented makes the conversion unverified. Dropping a residual at a bare-pointer boundary requires a proof that the destination implies it.

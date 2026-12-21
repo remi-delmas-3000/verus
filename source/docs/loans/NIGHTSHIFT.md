@@ -1,5 +1,7 @@
 # Nightshift goal · prove callable effects across abstraction boundaries
 
+> **Deferred to Stage 3.** This brief records the higher-order work. The [three-stage roadmap](ROADMAP.md) sets the current implementation priority to modular verification of direct calls.
+
 **Goal.** Starting from `626abfcc`, make a checked indirect call as
 accountable as a direct call. Given an arbitrary incoming watch, establish
 the actual call preconditions and all possible effects. Verify a higher-order
