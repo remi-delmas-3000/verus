@@ -57,6 +57,7 @@ pub struct SstSummary {
     pub function: String,
     pub notes: Vec<String>,
     pub operations: Vec<String>,
+    pub wrapped: Vec<String>,
 }
 
 /// What one run produced.
@@ -87,6 +88,7 @@ pub struct Expect {
     calls: Vec<CallExpectation>,
     callback_results: Vec<(&'static str, &'static str, &'static str)>,
     flows: Vec<(&'static str, Vec<(&'static str, u64)>)>,
+    wrapped: Vec<(&'static str, Vec<&'static str>)>,
     sst: Vec<(&'static str, Vec<&'static str>, Vec<&'static str>)>,
 }
 
@@ -232,6 +234,12 @@ impl Step {
         self
     }
 
+    /// Require a use of the packed local, beyond just declaring it.
+    pub fn wrapped(mut self, function: &'static str, locals: &[&'static str]) -> Self {
+        self.expect.wrapped.push((function, locals.to_vec()));
+        self
+    }
+
     fn crate_name_or_stem(&self) -> &'static str {
         self.crate_name.unwrap_or_else(|| self.file.strip_suffix(".rs").unwrap_or(self.file))
     }
@@ -240,7 +248,7 @@ impl Step {
 /// A set of files and the runs over them.
 pub struct Case {
     name: &'static str,
-    files: Vec<(&'static str, &'static str)>,
+    files: Vec<(&'static str, String)>,
     steps: Vec<Step>,
 }
 
@@ -250,7 +258,19 @@ pub fn case(name: &'static str) -> Case {
 
 impl Case {
     pub fn file(mut self, name: &'static str, contents: &'static str) -> Self {
-        self.files.push((name, contents));
+        self.files.push((name, contents.to_owned()));
+        self
+    }
+
+    /// Build a paired control from the same fixture. Fail on source drift
+    /// instead of silently testing an unchanged or ambiguous program.
+    pub fn variant(mut self, source: &str, name: &'static str, edits: &[(&str, &str)]) -> Self {
+        let mut text = self.files.iter().find(|(file, _)| *file == source).unwrap().1.clone();
+        for &(before, after) in edits {
+            assert_eq!(text.matches(before).count(), 1, "{source}: expected one {before:?}");
+            text = text.replace(before, after);
+        }
+        self.files.push((name, text));
         self
     }
 
@@ -374,7 +394,7 @@ fn run_step(dir: &Path, index: usize, step: &Step) -> Outcome {
     args.extend(["--error-format=json", "--output-json"].map(String::from));
     args.extend(step.args.iter().map(|s| s.to_string()));
     let sst_dir = format!("sst-{index}");
-    if !step.expect.sst.is_empty() || std::env::var_os("LOANS_RECORD").is_some() {
+    if !step.expect.sst.is_empty() || !step.expect.wrapped.is_empty() || std::env::var_os("LOANS_RECORD").is_some() {
         args.extend(["--log-dir", &sst_dir, "--log", "vir-sst"].map(String::from));
     }
     args.push(step.file.to_string());
@@ -451,6 +471,9 @@ fn run_step(dir: &Path, index: usize, step: &Step) -> Outcome {
     let sst_file = dir.join(&sst_dir).join("root-sst.vir");
     let sst_text = std::fs::read_to_string(&sst_file).unwrap_or_default();
     let mut sst_functions: Vec<&str> = step.expect.sst.iter().map(|(f, _, _)| *f).collect();
+    for (function, _) in &step.expect.wrapped {
+        if !sst_functions.contains(function) { sst_functions.push(function); }
+    }
     if std::env::var_os("LOANS_RECORD").is_some() {
         sst_functions = coverage.iter().map(|(f, _)| f.as_str()).collect();
     }
@@ -506,14 +529,18 @@ fn sst_summary(sst: &str, crate_name: &str, function: &str) -> Option<SstSummary
         &sst[start..start + head.len() + rest.find("(FunctionSst :name").unwrap_or(rest.len())];
     let note_re = regex::Regex::new(r#"Message :level Error :note "(loan check: [^"]+)""#).unwrap();
     let op_re = regex::Regex::new(
-        r"vstd::t%loans::(?:t%transfer::)?((?:transfer|shared_callback|shared_return|shared_static|shared_frame|projection|callback_operand|group)_\w+|checked_callback|check_callback_operand|checked_copy_exit|checked_read_borrow|checked_read_end|checked_frozen_read|scalar_frame_post|access_ok)",
+        r"vstd::t%loans::(?:t%transfer::)?((?:transfer|shared_callback|shared_return|shared_static|shared_frame|projection|callback_operand|group)_\w+|checked_callback|check_callback_operand|checked_copy_exit|checked_read_borrow|checked_read_end|checked_frozen_read|scalar_frame_post|access_ok|below_at_watch|extent_of_tag|same_alloc_of|span_of_tag)",
     )
     .unwrap();
     let notes = note_re.captures_iter(body).map(|c| c[1].to_string()).collect();
     let mut operations: Vec<String> = op_re.captures_iter(body).map(|c| c[1].to_string()).collect();
     operations.sort();
     operations.dedup();
-    Some(SstSummary { function: function.to_string(), notes, operations })
+    let packed = regex::Regex::new(r#"Exp Var \(VarIdent "loan_ref%([^"]+)""#).unwrap();
+    let mut wrapped = packed.captures_iter(body).map(|c| c[1].to_string()).collect::<Vec<_>>();
+    wrapped.sort();
+    wrapped.dedup();
+    Some(SstSummary { function: function.to_string(), notes, operations, wrapped })
 }
 
 fn compare(expect: &Expect, outcome: &Outcome) -> Vec<String> {
@@ -624,6 +651,14 @@ fn compare(expect: &Expect, outcome: &Outcome) -> Vec<String> {
             problems.push(format!("expected {x:?}, observed {site}"));
         }
     }
+    for (function, names) in &expect.wrapped {
+        let summary = outcome.sst.iter().find(|s| s.function == *function);
+        for name in names {
+            if !summary.is_some_and(|s| s.wrapped.iter().any(|n| n == name)) {
+                problems.push(format!("SST of {function} lacks a use of wrapped {name}"));
+            }
+        }
+    }
     for (function, notes, operations) in &expect.sst {
         match outcome.sst.iter().find(|s| s.function == *function) {
             None => problems.push(format!("no SST found for {function}")),
@@ -682,7 +717,7 @@ fn outcome_json(step: &Step, o: &Outcome) -> serde_json::Value {
             .collect::<Vec<_>>(),
         "coverage": o.coverage.iter().map(|(f, s)| vec![f, s]).collect::<Vec<_>>(),
         "sst": o.sst.iter().map(|s| serde_json::json!({
-            "function": s.function, "notes": s.notes, "operations": s.operations,
+            "function": s.function, "notes": s.notes, "operations": s.operations, "wrapped": s.wrapped,
         })).collect::<Vec<_>>(),
         "seconds": o.seconds,
     })

@@ -1,6 +1,6 @@
-// A provider that returns the promoted constant `&7`. Its return is not lowered
-// (returned_reference_needs_lowering), so a call through a pointer to it reports
-// missing_call_contract. The test records that coverage.
+// The promoted constant has its own allocation. A write to x after the call
+// must leave the returned reference readable. The test checks both the
+// static provider and the instrumented caller.
 use vstd::prelude::*;
 
 verus! {

@@ -1,8 +1,6 @@
-//! By-value pointer transfer. The value language erases several pointer
-//! decorations, so follow places before simplification and materialize each
-//! pointer leaf as a *separate* ghost local. Only the verification copy sees
-//! these locals. A place's field path selects a slot, never a byte offset in
-//! the pointee. Borrowing the address of the slot needs ordinary place lowering.
+//! By-value pointer transfer. Pair each reference leaf with its Ptr while
+//! pointer kinds and paths are still available. The static path identifies
+//! the slot. Borrowing its address needs ordinary place lowering.
 use super::*;
 use LoanPointerKind as Kind;
 use LoanProjection as PathStep;
@@ -44,14 +42,22 @@ impl Kind {
     }
 }
 
+fn raw_type(t: &Typ) -> Option<(&Typ, Kind)> {
+    let (ptr, kind) = match &**t {
+        TypX::Decorate(TypDecoration::ConstPtr, _, inner) => (inner, Kind::RawConst),
+        _ => (t, Kind::RawMut),
+    };
+    let TypX::Primitive(Primitive::Ptr, args) = &**ptr else { return None };
+    Some((args.first()?, kind))
+}
+
 fn shape(t: &Typ, path: &mut Vec<PathStep>, leaves: &mut Vec<LoanSlot>) -> Option<()> {
     let (kind, ty) = match &**t {
         TypX::Decorate(TypDecoration::Ref, _, inner) => (Kind::Shared, inner),
         TypX::MutRef(inner) => (Kind::Mutable, inner),
-        TypX::Primitive(Primitive::Ptr, args) => (Kind::RawMut, args.first()?),
-        TypX::Decorate(TypDecoration::ConstPtr, _, inner) => {
-            let TypX::Primitive(Primitive::Ptr, args) = &**inner else { return None };
-            (Kind::RawConst, args.first()?)
+        TypX::Primitive(Primitive::Ptr, _) | TypX::Decorate(TypDecoration::ConstPtr, ..) => {
+            let (target, kind) = raw_type(t)?;
+            (kind, target)
         }
         TypX::Decorate(TypDecoration::Box, Some(alloc), inner) => {
             let TypX::Datatype(Dt::Path(global), _, _) = &*alloc.allocator_typ else { return None };
@@ -119,9 +125,18 @@ pub(super) fn fits(f: &Function, flow: &LoanFlow) -> bool {
     let mut consumed = HashSet::new();
     for (&i, result) in flow.sources.iter().zip(&results) {
         let Some(input) = inputs.get(i) else { return false };
-        if result.kind != input.kind || result.width != input.width { return false; }
+        if result.width != input.width { return false; }
         let Some(a) = source_type(sig, input) else { return false };
         let Some(b) = source_type(sig, result) else { return false };
+        if input.kind != result.kind {
+            // Only the raw mutability qualifier can change. Retain the
+            // pointee signature, including all nested loan lifetimes.
+            if !input.kind.raw() || !result.kind.raw()
+                || !matches!((a, b), (LoanType::RawPointer { pointee: x, .. },
+                    LoanType::RawPointer { pointee: y, .. }) if x == y)
+            { return false; }
+            continue;
+        }
         if a != b || matches!(a, LoanType::Reference(LoanLifetime::Unrepresented, ..)) {
             return false;
         }
@@ -141,6 +156,24 @@ struct Leaf {
 impl Leaf {
     fn tag(&self, frame: &Frame, s: &Span) -> Expr {
         frame.model.call(s, "pointer_tag", vec![self.pointer.clone()])
+    }
+
+    /// Project the actual operand once it has been evaluated. A transfer
+    /// may reorder tuple fields, so use this binding's path, not its origin.
+    fn pack(&mut self, frame: &mut Frame, mut value: Expr, out: &mut Vec<Stmt>) -> Option<Expr> {
+        if self.kind == Kind::Boxed { return Some(value); }
+        let s = value.span.clone();
+        for step in &self.path {
+            let PathStep::Field(i) = step else { return None };
+            let TypX::Datatype(Dt::Tuple(n), args, _) = &*value.typ else { return None };
+            let typ = args.get(*i)?.clone();
+            let field = UnaryOpr::Field(crate::ast_util::mk_tuple_field_opr(*n, *i));
+            value = SpannedTyped::new(&s, &typ, ExprX::UnaryOpr(field, value));
+        }
+        let tag = self.tag(frame, &s);
+        let (payload, ptr) = reference_value::pack(&s, frame.temp("loan_ref%transfer"), value, tag, out);
+        self.pointer = frame.model.call(&s, self.kind.constructor(), vec![ptr]);
+        Some(payload)
     }
 
     fn store(frame: &mut Frame, s: &Span, kind: Kind, tag: Expr, out: &mut Vec<Stmt>) -> Expr {
@@ -187,7 +220,21 @@ impl Locals {
             ExprX::Const(_) if matches!(&*e.typ, TypX::Int(_) | TypX::Bool) => Some(Vec::new()),
             ExprX::ReadPlace(p, k) => match info.read_kind_finals.get(&k.id)? {
                 ReadKind::Move(_) => self.load(p, true),
-                ReadKind::Copy => self.load(p, false),
+                ReadKind::Copy => {
+                    let mut leaves = self.load(p, false)?;
+                    // VIR represents a raw mutability cast as a read whose
+                    // result has a different ConstPtr decoration. Preserve
+                    // the Ptr while changing the destination kind.
+                    if let [leaf] = leaves.as_mut_slice()
+                        && leaf.path.is_empty() && leaf.kind.raw()
+                    {
+                        let (source, _) = raw_type(&p.typ)?;
+                        let (target, kind) = raw_type(&e.typ)?;
+                        if !crate::ast_util::types_equal(source, target) { return None; }
+                        leaf.kind = kind;
+                    }
+                    Some(leaves)
+                }
                 ReadKind::ImmutBor => {
                     let PlaceX::DerefValue(ValueDeref::Shared, _, base) = &p.x else { return None };
                     let slots = self.load(base, false)?;
@@ -409,9 +456,9 @@ pub(super) fn instrument_transfer(
             tag = run.retag(frame, at, source, tag, slot.kind.reserve(), true, &mut out);
         }
         let pointer = Leaf::store(frame, at, slot.kind, tag, &mut out);
-        locals.slots.entry(p.x.name.clone()).or_default().push(Leaf {
-            path: path.to_vec(), kind: slot.kind, source, pointer,
-        });
+        let mut leaf = Leaf { path: path.to_vec(), kind: slot.kind, source, pointer };
+        leaf.pack(frame, var(at, &p.x.name, &p.x.typ), &mut out)?;
+        locals.slots.entry(p.x.name.clone()).or_default().push(leaf);
     }
 
     let mut tail = body;
@@ -446,7 +493,10 @@ pub(super) fn instrument_transfer(
                     };
                     out.push(st.clone());
                     out.extend(after);
-                    let saved = materialize(frame, &mut run, &st.span, &b.typ, leaves, &mut out)?;
+                    let mut saved = materialize(frame, &mut run, &st.span, &b.typ, leaves, &mut out)?;
+                    for leaf in &mut saved {
+                        leaf.pack(frame, var(&st.span, &b.name, &b.typ), &mut out)?;
+                    }
                     if locals.slots.insert(b.name.clone(), saved).is_some() { return None; }
                 }
                 StmtX::Expr(e) if proof_observation(e) => out.push(st.clone()),
@@ -485,6 +535,16 @@ pub(super) fn instrument_transfer(
         }
         leaves = move_leaves(frame, &mut run, &source.span, &result_slots, leaves, &mut out)?;
         leaves = move_leaves(frame, &mut run, &call.span, &result_slots, leaves, &mut out)?;
+    }
+    // A cast from const to mut can be represented only on the enclosing
+    // block. Use the declared output type for that final coercion.
+    if let [leaf] = leaves.as_mut_slice()
+        && leaf.path.is_empty() && leaf.kind.raw()
+        && let Some((target, kind)) = raw_type(&f.x.outer_ret.x.typ)
+    {
+        let (actual, _) = raw_type(&tail.typ)?;
+        if !crate::ast_util::types_equal(actual, target) { return None; }
+        leaf.kind = kind;
     }
     let mut returned = move_leaves(frame, &mut run, s, &result_slots, leaves, &mut out)?;
     // Elided mutable reborrows happen after the operand they adjust.
@@ -544,7 +604,10 @@ pub(super) fn instrument_transfer(
         model.call(s, "projection_frame", vec![observed, state.clone(), base.clone(), k.clone(), mk_bool(s, true)])
     };
     out.push(run.check(frame, s, frame_post, "transferring the pointers must preserve the watch and close all protectors"));
-    for leaf in &returned {
+    let mut result_value = var(s, &id, &tail.typ);
+    for leaf in &mut returned {
+        let payload = leaf.pack(frame, result_value.clone(), &mut out)?;
+        if leaf.path.is_empty() { result_value = payload; }
         let source = parents[leaf.source].clone();
         let actual = if model.control && !run.delegated && projection.is_none() {
             projection::arbitrary(frame, s, &mut out, "loan_unconstrained_pointer%", "shared_pointer")
@@ -557,8 +620,21 @@ pub(super) fn instrument_transfer(
         let ok = result(model, s, state.clone(), base.clone(), k.clone(), leaf.kind, source, actual);
         out.push(run.check(frame, s, ok, "a returned pointer must preserve its source, range and ancestry"));
     }
+    // transfer_origin establishes the permission of the concrete result.
+    // Only then check the author's additional claims against the same exit.
+    if let Some(contract) = model.spatial_posts.get(&f.x.name) {
+        let [leaf] = returned.as_slice() else { return None };
+        if projection.is_none() || !leaf.path.is_empty() { return None; }
+        let clauses = contract.instantiate(model, &parents, &leaf.tag(frame, s), &state, |i| {
+            f.x.params.get(i).map(|p| var(&p.span, &p.x.name, &p.x.typ))
+        }).ok()?;
+        for clause in clauses {
+            let at = clause.span.clone();
+            out.push(run.check(frame, &at, clause, "the returned reference must satisfy its public loan postcondition"));
+        }
+    }
     header.extend(out);
-    Some((mk_block(&body.span, header, Some(var(s, &id, &tail.typ))),
+    Some((mk_block(&body.span, header, Some(result_value)),
         coverage))
 }
 

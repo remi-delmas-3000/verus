@@ -1,7 +1,7 @@
 // The write-before-read order: the owner is written between the call and the
 // read of the result. Unsound for a target that returns its argument.
-// Measured 2026-12-19: A rejects inside expand, line 16; B fails closed at the
-// use of the result, line 22.
+// The monitor checks the dependency on x across the wrapper and rejects
+// the read after the owner write.
 use vstd::prelude::*;
 
 verus! {

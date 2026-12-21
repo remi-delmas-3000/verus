@@ -1,9 +1,9 @@
 // Unsound caller, verified without the provider's source: only the exported contract and
 // the compiled rlib are present. The coercion drops the implied bound `'inp: 'out`
 // (rust#25860), and the result of the call is read after its lender `x` is reassigned.
-// Measured: both checkers reject at the coercion, because a residual obligation of a
-// target in another crate is not mapped yet (open requirement 4 of the design record).
-// Intended: checker A rejects the direct call inside `expand`; checker B accepts the
+// The paired control removes the intervening write. Both runs check that the
+// imported provider dependency reaches the local user through expand.
+// Checker A rejects the invocation inside `expand`. Checker B accepts the
 // coercion, carries the edge from the imported contract, and rejects the read of `r`
 // after `x` is reassigned (line 22).
 use vstd::prelude::*;

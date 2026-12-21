@@ -69,7 +69,7 @@ fn coercion_in_closure() {
         .fails()
         .no_counts()
         .errors(&[
-            ("loan check: the result of this call through the pointer (condition `for<'x> 'x: 'static`) derives from its arg", "coercion_in_closure.rs:14:9", "f(&&(), &*b)"),
+            ("loan check: a locally shortened result can escape or require a longer lifetime. Use the lender's lifetime or keep the result local", "coercion_in_closure.rs:14:9", "f(&&(), &*b)"),
         ])
         .coverage(&[]))
         .check();
@@ -122,17 +122,17 @@ fn ensures_false() {
                     ("postcondition not satisfied", "ensures_false.rs:7:13", "false"),
                 ])
                 .coverage(&[
-                    ("expand", "returned_reference_needs_lowering"),
-                    ("expand_mut", "returned_reference_needs_lowering"),
-                    ("lifetime_translator", "returned_reference_needs_lowering"),
-                    ("lifetime_translator_mut", "returned_reference_needs_lowering"),
-                    ("lifetime_translator_ok", "returned_reference_needs_lowering"),
+                    ("expand", "shared_projection_instrumented"),
+                    ("expand_mut", "shared_projection_instrumented"),
+                    ("lifetime_translator", "shared_projection_instrumented"),
+                    ("lifetime_translator_mut", "shared_projection_instrumented"),
+                    ("lifetime_translator_ok", "shared_projection_instrumented"),
                 ]),
         )
         .check();
 }
 
-/// Example B of RUSTC-LIFETIME-HOLE.md (docs/loans) with a verified expand_mut.
+/// Dropped lifetime bound with a verified expand_mut.
 #[test]
 fn example_b() {
     case("example_b")
@@ -169,24 +169,28 @@ fn exec_lender_live() {
                 .succeeds()
                 .counts(2, 0)
                 .coverage(&[
-                    ("lifetime_translator", "returned_reference_needs_lowering"),
+                    ("lifetime_translator", "shared_projection_instrumented"),
                     ("reader", "local_frame_instrumented"),
                 ])
                 .sst(
                     "reader",
                     &[
+                        "loan check: initializing a promoted reference slot must be permitted",
                         "loan check: allocation must be permitted",
                         "loan check: shared borrow must be permitted",
-                        "loan check: the call must establish the protected shared argument",
+                        "loan check: shared borrow must be permitted",
+                        "loan check: the call must establish the protected arguments and return",
                         "loan check: shared borrow must be permitted",
                         "loan check: read must be permitted",
                         "loan check: deallocation must be permitted",
                     ],
                     &[
                         "access_ok",
-                        "shared_return_entry",
-                        "shared_return_exit",
-                        "shared_return_tag",
+                        "checked_frozen_read",
+                        "projection_entry",
+                        "projection_frame",
+                        "projection_input",
+                        "transfer_result",
                     ],
                 ),
         )
@@ -223,7 +227,7 @@ fn exec_lender_written() {
                     "*r",
                 )])
                 .coverage(&[
-                    ("lifetime_translator", "returned_reference_needs_lowering"),
+                    ("lifetime_translator", "shared_projection_instrumented"),
                     ("reader", "local_frame_instrumented"),
                 ]),
         )
@@ -271,9 +275,32 @@ fn expand_mut_alias() {
         .fails()
         .no_counts()
         .errors(&[
-            ("loan check: the result of this call through the pointer (condition `for<'y> 'y: 'long`) derives from its argum", "expand_mut_alias.rs:14:13", "f(&&(), x)"),
+            ("loan check: a locally shortened result can escape or require a longer lifetime. Use the lender's lifetime or keep the result local", "expand_mut_alias.rs:17:5", "r"),
         ])
         .coverage(&[]))
+        // Separate the return escape from the two competing writes.
+        .variant("expand_mut_alias.rs", "escape.rs", &[("*x = 1;", "")])
+        .step(run(B, "escape.rs").fails().no_counts().errors(&[(
+            "loan check: a locally shortened result can escape or require a longer lifetime. Use the lender's lifetime or keep the result local",
+            "escape.rs:17:5", "r",
+        )]))
+        .variant("expand_mut_alias.rs", "local.rs", &[
+            (" -> (r: &'long mut u32)", ""),
+            ("    ensures *r == 2, *final(x) == 2,", ""),
+            ("    r\n", ""),
+        ])
+        .step(run(B, "local.rs").fails().counts(1, 1)
+            .errors(&[("loan check: write must be permitted", "local.rs:16:5", "*r")])
+            .coverage(&[
+                ("expand_mut_alias", "mutable_frame_body_instrumented"),
+                ("lifetime_translator_mut", "shared_projection_instrumented"),
+            ]))
+        .variant("local.rs", "exclusive.rs", &[("*x = 1;", "")])
+        .step(run(B, "exclusive.rs").succeeds().counts(2, 0)
+            .coverage(&[
+                ("expand_mut_alias", "mutable_frame_body_instrumented"),
+                ("lifetime_translator_mut", "shared_projection_instrumented"),
+            ]))
         .check();
 }
 
@@ -353,9 +380,9 @@ fn first_second_pair() {
         .file("first_second_pair.rs", include_str!("fixtures/dropped_bounds/first_second_pair.rs"))
         .step(run(A, "first_second_pair.rs").succeeds().counts(3, 0).coverage(&[]))
         .step(run(B, "first_second_pair.rs").succeeds().counts(3, 0).coverage(&[
-            ("choose", "missing_call_contract"),
+            ("choose", "local_frame_instrumented"),
             ("first", "shared_scalar_return_instrumented"),
-            ("second", "returned_reference_needs_lowering"),
+            ("second", "shared_static_return_instrumented"),
         ]))
         .check();
 }
@@ -371,12 +398,26 @@ fn honest_expand_exec() {
         .counts(3, 0)
         .coverage(&[]))
         .step(run(B, "honest_expand_exec.rs")
-        .fails()
-        .no_counts()
-        .errors(&[
-            ("loan check: the result of `honest_expand_exec::expand` derives from its argument through a bound dropped by a ", "honest_expand_exec.rs:22:13", "expand(&x)"),
+        .call("expand", "forwarded_dependency", 1, &[(1, 0)])
+        .call("reader", "bounded_local_use", 0, &[(0, 0)])
+        .succeeds()
+        .counts(3, 0)
+        .coverage(&[
+            ("expand", "shared_projection_instrumented"),
+            ("lifetime_translator", "shared_projection_instrumented"),
+            ("reader", "local_frame_instrumented"),
+        ]))
+        .variant("honest_expand_exec.rs", "same_value.rs", &[
+            ("let x = 5u32;", "let mut x = 5u32;"),
+            ("    *r\n", "    x = 5;\n    *r\n"),
         ])
-        .coverage(&[]))
+        .step(run(B, "same_value.rs").fails().counts(2, 1)
+            .errors(&[("loan check: read must be permitted", "same_value.rs:24:5", "*r")])
+            .coverage(&[
+                ("expand", "shared_projection_instrumented"),
+                ("lifetime_translator", "shared_projection_instrumented"),
+                ("reader", "local_frame_instrumented"),
+            ]))
         .check();
 }
 
@@ -444,8 +485,8 @@ fn honest_reader() {
         .step(run(A, "honest_reader.rs").succeeds().counts(4, 0).coverage(&[]))
         .step(run(B, "honest_reader.rs").succeeds().counts(4, 0).coverage(&[
             ("Shared::write_two", "parameter_needs_lowering"),
-            ("expand", "returned_reference_needs_lowering"),
-            ("lifetime_translator", "returned_reference_needs_lowering"),
+            ("expand", "shared_projection_instrumented"),
+            ("lifetime_translator", "shared_projection_instrumented"),
             ("two_reads", "no_local_owner_selected"),
         ]))
         .check();
@@ -481,8 +522,8 @@ fn honest_reader_stale() {
                 )])
                 .coverage(&[
                     ("Shared::write_two", "parameter_needs_lowering"),
-                    ("expand", "returned_reference_needs_lowering"),
-                    ("lifetime_translator", "returned_reference_needs_lowering"),
+                    ("expand", "shared_projection_instrumented"),
+                    ("lifetime_translator", "shared_projection_instrumented"),
                     ("two_reads", "no_local_owner_selected"),
                 ]),
         )
@@ -499,7 +540,7 @@ fn local_pointer_call() {
         )
         .step(run(A, "local_pointer_call.rs").succeeds().counts(2, 0).coverage(&[]))
         .step(run(B, "local_pointer_call.rs").succeeds().counts(2, 0).coverage(&[
-            ("lifetime_translator", "returned_reference_needs_lowering"),
+            ("lifetime_translator", "shared_projection_instrumented"),
             ("local", "no_local_owner_selected"),
         ]))
         .check();
@@ -624,8 +665,8 @@ fn reader_uses_before_release() {
         )
         .step(run(B, "reader_uses_before_release.rs").succeeds().counts(4, 0).coverage(&[
             ("Shared::write_two", "parameter_needs_lowering"),
-            ("expand", "returned_reference_needs_lowering"),
-            ("lifetime_translator", "returned_reference_needs_lowering"),
+            ("expand", "shared_projection_instrumented"),
+            ("lifetime_translator", "shared_projection_instrumented"),
             ("two_reads", "no_local_owner_selected"),
         ]))
         .check();
@@ -660,8 +701,8 @@ fn reader_uses_before_release_false() {
                 )])
                 .coverage(&[
                     ("Shared::write_two", "parameter_needs_lowering"),
-                    ("expand", "returned_reference_needs_lowering"),
-                    ("lifetime_translator", "returned_reference_needs_lowering"),
+                    ("expand", "shared_projection_instrumented"),
+                    ("lifetime_translator", "shared_projection_instrumented"),
                     ("two_reads", "no_local_owner_selected"),
                 ]),
         )
@@ -697,8 +738,8 @@ fn stale_reader_copied_pointer() {
                 )])
                 .coverage(&[
                     ("Shared::write_two", "parameter_needs_lowering"),
-                    ("expand", "returned_reference_needs_lowering"),
-                    ("lifetime_translator", "returned_reference_needs_lowering"),
+                    ("expand", "shared_projection_instrumented"),
+                    ("lifetime_translator", "shared_projection_instrumented"),
                     ("two_reads", "no_local_owner_selected"),
                 ]),
         )
@@ -734,8 +775,8 @@ fn stale_reader_fnptr() {
                 )])
                 .coverage(&[
                     ("Shared::write_two", "parameter_needs_lowering"),
-                    ("expand", "returned_reference_needs_lowering"),
-                    ("lifetime_translator", "returned_reference_needs_lowering"),
+                    ("expand", "shared_projection_instrumented"),
+                    ("lifetime_translator", "shared_projection_instrumented"),
                     ("two_reads", "no_local_owner_selected"),
                 ]),
         )
@@ -772,8 +813,8 @@ fn static_target() {
 
 /// The write-before-read order: the owner is written between the call and the
 /// read of the result. Unsound for a target that returns its argument.
-/// Measured 2026-12-19: A rejects inside expand, line 16; B fails closed at the
-/// use of the result, line 22.
+/// The monitor checks the dependency on x across the wrapper and rejects
+/// the read after the owner write.
 #[test]
 fn write_before_read() {
     case("write_before_read")
@@ -787,10 +828,14 @@ fn write_before_read() {
         .coverage(&[]))
         .step(run(B, "write_before_read.rs")
         .fails()
-        .no_counts()
+        .counts(2, 1)
         .errors(&[
-            ("loan check: the result of `write_before_read::expand` derives from its argument through a bound dropped by a f", "write_before_read.rs:23:13", "expand(&x)"),
+            ("loan check: read must be permitted", "write_before_read.rs:25:5", "*r"),
         ])
-        .coverage(&[]))
+        .coverage(&[
+            ("expand", "shared_projection_instrumented"),
+            ("lifetime_translator", "shared_projection_instrumented"),
+            ("use_after_write", "local_frame_instrumented"),
+        ]))
         .check();
 }

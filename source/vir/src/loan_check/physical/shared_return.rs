@@ -705,13 +705,13 @@ fn finish_path(frame: &mut Frame, f: &Function, path: ReturnPath) -> Result<Expr
         "loan check: the callee must establish its monitor postcondition".into(),
     ));
     if let Some(post) = frame.model.spatial_posts.get(&f.x.name) {
-        let clauses = post.instantiate(frame.model, &caller_tag, &tag, |i| {
+        let clauses = post.instantiate(frame.model, &[caller_tag], &tag, &frame.state(s), |i| {
             f.x.params.get(i).map(|p| var(&p.span, &p.x.name, &p.x.typ))
         })
             .map_err(|_| PhysicalCoverage::UnsupportedBody { span: s.as_string.to_string() })?;
         for condition in clauses {
             let at = condition.span.clone();
-            steps.push(frame.check(&at, condition, "loan check: the returned reference must satisfy its public span postcondition".into()));
+            steps.push(frame.check(&at, condition, "loan check: the returned reference must satisfy its public loan postcondition".into()));
         }
     }
     Ok(mk_block(&body.span, steps, Some(result)))

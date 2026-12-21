@@ -113,7 +113,7 @@ fn apply_opaque() {
                     ("apply", "shared_frame_body_instrumented"),
                     ("first", "shared_scalar_return_instrumented"),
                     ("second_static", "shared_static_return_instrumented"),
-                    ("uses", "missing_call_contract"),
+                    ("uses", "local_frame_instrumented"),
                 ]),
         )
         .step(
@@ -142,23 +142,30 @@ fn apply_opaque() {
                     ("apply", "shared_frame_body_instrumented"),
                     ("first", "shared_scalar_return_instrumented"),
                     ("second_static", "shared_static_return_instrumented"),
-                    ("uses", "missing_call_contract"),
+                    ("uses", "local_frame_instrumented"),
                 ]),
         )
         .check();
 }
 
-/// A provider that returns the promoted constant `&7`. Its return is not lowered
-/// (returned_reference_needs_lowering), so a call through a pointer to it reports
-/// missing_call_contract. The test records that coverage.
+/// A promoted constant has a static origin. Writing the argument's owner
+/// after the call must leave the result readable.
 #[test]
 fn promoted_constant() {
     case("promoted_constant")
         .file("promoted_constant.rs", include_str!("fixtures/acceptance/promoted_constant.rs"))
         .step(run(A, "promoted_constant.rs").succeeds().counts(2, 0).coverage(&[]))
         .step(run(B, "promoted_constant.rs").succeeds().counts(2, 0).coverage(&[
-            ("read", "missing_call_contract"),
-            ("second_promoted", "returned_reference_needs_lowering"),
+            ("read", "local_frame_instrumented"),
+            ("second_promoted", "shared_static_return_instrumented"),
+        ]))
+        .variant("promoted_constant.rs", "independent.rs", &[
+            ("let x = 1u32;", "let mut x = 1u32;"),
+            ("    *r\n", "    x = 9;\n    *r\n"),
+        ])
+        .step(run(B, "independent.rs").succeeds().counts(2, 0).coverage(&[
+            ("read", "local_frame_instrumented"),
+            ("second_promoted", "shared_static_return_instrumented"),
         ]))
         .check();
 }
@@ -302,20 +309,27 @@ fn apply_opaque_v2() {
             ("apply", "shared_frame_body_instrumented"),
             ("first", "shared_scalar_return_instrumented"),
             ("second_static", "shared_static_return_instrumented"),
-            ("uses", "missing_call_contract"),
+            ("uses", "local_frame_instrumented"),
         ])
         .sst(
             "apply",
             &[
                 "loan check: protected shared borrow must be permitted",
-                "loan check: shared borrow must be permitted",
                 "loan check: the call must establish the callback interface of the pointer type",
-                "loan check: shared borrow must be permitted",
                 "loan check: read must be permitted",
                 "loan check: ending the argument protector must be permitted",
                 "loan check: the callee must establish its monitor postcondition",
             ],
-            &["access_ok", "shared_callback_choice", "shared_callback_entry", "shared_callback_exit", "shared_callback_tag", "shared_frame_closed", "shared_frame_entry"],
+            &[
+                "access_ok",
+                "callback_operand_choice",
+                "callback_operand_entry",
+                "callback_operand_tag",
+                "check_callback_operand",
+                "checked_frozen_read",
+                "scalar_frame_post",
+                "shared_frame_entry",
+            ],
         )
         .sst(
             "uses",
@@ -324,22 +338,37 @@ fn apply_opaque_v2() {
                 "loan check: the conversion of `apply_opaque_v2::second_static` must refine the callback interface of the pointer type",
                 "loan check: the conversion of `apply_opaque_v2::first` must refine the callback interface of the pointer type",
                 "loan check: the conversion of `apply_opaque_v2::second_static` must refine the callback interface of the pointer type",
+                "loan check: allocation must be permitted",
+                "loan check: shared borrow must be permitted",
+                "loan check: shared borrow must be permitted",
+                "loan check: the call needs a live argument and a fresh activation for its internal loans",
+                "loan check: shared borrow must be permitted",
+                "loan check: shared borrow must be permitted",
+                "loan check: the call needs a live argument and a fresh activation for its internal loans",
+                "loan check: shared borrow must be permitted",
+                "loan check: shared borrow must be permitted",
+                "loan check: the call needs a live argument and a fresh activation for its internal loans",
+                "loan check: deallocation must be permitted",
             ],
-            &["shared_callback_choice", "shared_callback_entry", "shared_callback_exit", "shared_callback_tag", "shared_return_entry", "shared_return_exit", "shared_return_tag", "shared_static_entry", "shared_static_exit", "shared_static_tag"],
+            &[
+                "scalar_frame_post",
+                "shared_callback_refinement",
+                "shared_frame_entry",
+            ],
         ))
         .step(run(C, "apply_opaque_v2.rs")
         .fails()
         .counts(4, 1)
         .errors(&[
-            ("loan check: ending the argument protector must be permitted", "apply_opaque_v2.rs:21:1", "{"),
             ("loan check: shared borrow must be permitted", "apply_opaque_v2.rs:22:13", "f(x)"),
+            ("loan check: the callee must establish its monitor postcondition", "apply_opaque_v2.rs:21:1", "{"),
         ])
         .coverage(&[
             ("SEVEN", "value_callee_preserves_monitor"),
             ("apply", "shared_frame_body_instrumented"),
             ("first", "shared_scalar_return_instrumented"),
             ("second_static", "shared_static_return_instrumented"),
-            ("uses", "missing_call_contract"),
+            ("uses", "local_frame_instrumented"),
         ]))
         .check();
 }

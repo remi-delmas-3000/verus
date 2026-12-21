@@ -215,12 +215,24 @@ fn v18a_inline_cast_if_stale() {
                 )])
                 .coverage(&[]),
         )
-        .step(run(B, "v18a_inline_cast_if_stale.rs").succeeds().counts(4, 0).coverage(&[
+        .step(run(B, "v18a_inline_cast_if_stale.rs").fails()
+        .counts(3, 1)
+        .errors(&[
+            ("loan check: read must be permitted", "v18a_inline_cast_if_stale.rs:20:17", "*ry"),
+        ]).coverage(&[
             ("SEVEN", "value_callee_preserves_monitor"),
             ("first", "shared_scalar_return_instrumented"),
-            ("read_cast_if", "missing_call_contract"),
+            ("read_cast_if", "local_frame_instrumented"),
             ("second_static", "shared_static_return_instrumented"),
         ]))
+        .variant("v18a_inline_cast_if_stale.rs", "live.rs", &[("y = 2;", "")])
+        .step(run(B, "live.rs").succeeds().counts(4, 0)
+            .coverage(&[
+                ("SEVEN", "value_callee_preserves_monitor"),
+                ("first", "shared_scalar_return_instrumented"),
+                ("read_cast_if", "local_frame_instrumented"),
+                ("second_static", "shared_static_return_instrumented"),
+            ]))
         .check();
 }
 
@@ -243,12 +255,24 @@ fn v18d_inline_single_stale() {
                 )])
                 .coverage(&[]),
         )
-        .step(run(B, "v18d_inline_single_stale.rs").succeeds().counts(4, 0).coverage(&[
+        .step(run(B, "v18d_inline_single_stale.rs").fails()
+        .counts(3, 1)
+        .errors(&[
+            ("loan check: read must be permitted", "v18d_inline_single_stale.rs:20:17", "*ry"),
+        ]).coverage(&[
             ("SEVEN", "value_callee_preserves_monitor"),
             ("first", "shared_scalar_return_instrumented"),
-            ("read_single", "missing_call_contract"),
+            ("read_single", "local_frame_instrumented"),
             ("second_static", "shared_static_return_instrumented"),
         ]))
+        .variant("v18d_inline_single_stale.rs", "live.rs", &[("y = 2;", "")])
+        .step(run(B, "live.rs").succeeds().counts(4, 0)
+            .coverage(&[
+                ("SEVEN", "value_callee_preserves_monitor"),
+                ("first", "shared_scalar_return_instrumented"),
+                ("read_single", "local_frame_instrumented"),
+                ("second_static", "shared_static_return_instrumented"),
+            ]))
         .check();
 }
 
@@ -268,12 +292,24 @@ fn v18f_inline_write_cond() {
                 )])
                 .coverage(&[]),
         )
-        .step(run(B, "v18f_inline_write_cond.rs").succeeds().counts(4, 0).coverage(&[
+        .step(run(B, "v18f_inline_write_cond.rs").fails()
+        .counts(3, 1)
+        .errors(&[
+            ("loan check: read must be permitted", "v18f_inline_write_cond.rs:20:13", "*ry"),
+        ]).coverage(&[
             ("SEVEN", "value_callee_preserves_monitor"),
             ("first", "shared_scalar_return_instrumented"),
-            ("read_write_cond", "missing_call_contract"),
+            ("read_write_cond", "local_frame_instrumented"),
             ("second_static", "shared_static_return_instrumented"),
         ]))
+        .variant("v18f_inline_write_cond.rs", "live.rs", &[("y = 2;", "")])
+        .step(run(B, "live.rs").succeeds().counts(4, 0)
+            .coverage(&[
+                ("SEVEN", "value_callee_preserves_monitor"),
+                ("first", "shared_scalar_return_instrumented"),
+                ("read_write_cond", "local_frame_instrumented"),
+                ("second_static", "shared_static_return_instrumented"),
+            ]))
         .check();
 }
 
@@ -408,8 +444,22 @@ fn w04p_escape_positive() {
             "u_borrow",
             &[
                 "loan check: the conversion of `w04p_escape_positive::first` must refine the callback interface of the pointer type",
+                "loan check: allocation must be permitted",
+                "loan check: allocation must be permitted",
+                "loan check: shared borrow must be permitted",
+                "loan check: read must be permitted",
+                "loan check: shared borrow must be permitted",
+                "loan check: shared borrow must be permitted",
+                "loan check: the call needs a live argument and a fresh activation for its internal loans",
+                "loan check: deallocation must be permitted",
+                "loan check: deallocation must be permitted",
             ],
-            &["shared_callback_choice", "shared_callback_entry", "shared_callback_exit", "shared_callback_tag", "shared_return_entry", "shared_return_exit", "shared_return_tag"],
+            &[
+                "access_ok",
+                "scalar_frame_post",
+                "shared_callback_refinement",
+                "shared_frame_entry",
+            ],
         ))
         .check();
 }
@@ -439,8 +489,11 @@ fn x04_checked_getter() {
             "get",
             &[
                 "loan check: the conversion of `x04_checked_getter::first` must refine the callback interface of the pointer type",
+                "loan check: this call must preserve its incoming monitor",
             ],
-            &["shared_callback_choice", "shared_callback_entry", "shared_callback_exit", "shared_callback_tag", "shared_return_entry", "shared_return_exit", "shared_return_tag"],
+            &[
+                "shared_callback_refinement",
+            ],
         ))
         .check();
 }
@@ -474,7 +527,7 @@ fn p1b_twice_rlimit() {
         .step(run(B, "p1b_twice_rlimit.rs").succeeds().counts(3, 0).coverage(&[
             ("apply_twice", "shared_frame_body_instrumented"),
             ("first", "shared_scalar_return_instrumented"),
-            ("uses", "missing_call_contract"),
+            ("uses", "local_frame_instrumented"),
         ]))
         .check();
 }

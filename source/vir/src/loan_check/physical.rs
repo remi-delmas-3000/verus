@@ -4,7 +4,9 @@
 use super::*;
 use crate::ast_util::{mk_eq, mk_implies, mk_int_lit_from_usize as integer};
 use crate::ast_visitor::{VisitorControlFlow, expr_visitor_walk};
+mod variants;
 mod loop_refs;
+pub(super) mod reference_value;
 mod loop_history;
 mod parameter_loop;
 mod nested_mut;
@@ -77,6 +79,7 @@ pub(super) struct Model {
     frozen_layouts: HashMap<Dt, Arc<LoanLayout>>,
     public_bool_fields: HashSet<(Dt, Ident)>,
     stored_records: HashMap<Dt, Vec<stored::Slot>>,
+    variant_types: HashSet<Dt>,
     layouts: HashMap<Dt, Arc<LoanLayout>>,
     // Every byte of these frozen records belongs to a supported leaf field.
     unpadded: HashSet<Dt>,
@@ -244,6 +247,8 @@ impl Model {
             statics,
             public_bool_fields,
             stored_records,
+            variant_types: krate.datatypes.iter().filter(|d| variants::supported(d))
+                .map(|d| d.x.name.clone()).collect(),
             operations,
             pointer_flows: krate.functions.iter().filter_map(|f| {
                 let flow = f.x.attrs.loan_signature.as_ref()?.pointer_flow.as_ref()?;
@@ -635,7 +640,8 @@ struct Frame<'a> {
     monitor: VarIdent,
     owners: HashSet<VarIdent>,
     tags: HashSet<VarIdent>,
-    stored: HashMap<VarIdent, HashMap<Ident, VarIdent>>,
+    stored: HashMap<VarIdent, HashMap<Ident, stored::FieldValue>>,
+    variants: HashMap<VarIdent, Expr>,
     active: Vec<LiveOwner>,
     // Immutable shared bindings created directly from an owner still in scope.
     shared_owners: Vec<(VarIdent, VarIdent)>,
@@ -914,7 +920,7 @@ impl Frame<'_> {
             }
             PlaceX::DerefMut(base) | PlaceX::DerefValue(ValueDeref::Shared, _, base) => {
                 if let Some((holder, field)) = stored::holder_field(base) {
-                    return Some(Some(self.tag(&p.span, self.stored.get(holder)?.get(&field.field)?)?));
+                    return Some(Some(self.field_tag(&p.span, holder, &field.field)?));
                 }
                 let PlaceX::Local(v) = &base.x else {
                     return None;
@@ -937,9 +943,13 @@ impl Frame<'_> {
     }
 
     fn access(&self, p: &Place, write: bool) -> Option<Vec<Stmt>> {
-        // Only the constructor installs a stored tag. Replacing a pointer
-        // field would also have to replace that tag on the same path.
+        // Pointer-field writes must go through replace_field, which updates
+        // the slot's provenance on the same control-flow path.
         if is_borrowed_resource_type(&p.typ) && matches!(&p.x, PlaceX::Field(..)) { return None; }
+        self.place_access(p, write)
+    }
+
+    fn place_access(&self, p: &Place, write: bool) -> Option<Vec<Stmt>> {
         let Some(tag) = self.place_tag(p)? else {
             return Some(vec![]);
         };
@@ -1466,6 +1476,17 @@ impl Frame<'_> {
                             init: Some(p.new_x(PlaceX::Temporary(value))),
                             els: None, assert_irrefutable: *assert_irrefutable,
                         }));
+                    } else if matches!(&*b.typ, TypX::Datatype(..))
+                        && let Some(packed) = self.packed_type(&b.typ)
+                        && b.user_mut == Some(false) && matches!(b.by_ref, ByRef::No)
+                        && let PlaceX::Temporary(ctor) = &p.x
+                    {
+                        let value = self.variant_value(&b.name, ctor, &packed, &mut out)?;
+                        out.push(st.new_x(StmtX::Decl {
+                            pattern: pattern.clone(), mode: *mode,
+                            init: Some(p.new_x(PlaceX::Temporary(value))),
+                            els: None, assert_irrefutable: *assert_irrefutable,
+                        }));
                     } else if is_borrowed_resource_type(&b.typ) {
                         let (setup, init) = self.reference_initializer(p, &b.name)?;
                         out.extend(setup);
@@ -1489,6 +1510,7 @@ impl Frame<'_> {
                             pattern: pattern.clone(), mode: *mode, init: Some(init),
                             els: None, assert_irrefutable: *assert_irrefutable,
                         }));
+                        self.check_slice_width(&pattern.span, &b.name, &b.typ, &mut out)?;
                     } else if matches!(&*b.typ, TypX::Datatype(dt, ..) if self.model.stored_records.contains_key(dt)) {
                         self.stored_record(st, p, &b.name, &mut out)?;
                     } else {
@@ -1690,7 +1712,7 @@ impl Frame<'_> {
                 out.extend(setup);
                 parent = self.tag(&arg.span, &id);
                 if let ScalarLoanAccess::SharedReturnStored(slot) = &effect.access {
-                    stored = Some(self.tag(&arg.span, self.stored.get(&id)?.get(&slot.field)?)?);
+                    stored = Some(self.field_tag(&arg.span, &id, &slot.field)?);
                 }
                 evaluated.clone()
             } else {
@@ -1732,8 +1754,8 @@ impl Frame<'_> {
         ));
         let effect_args = vec![self.state(s), parent.clone(), name];
         if let Some(names) = return_names {
-            let transferred = self.deliver_reference(s, &mut out, effect_args, &names, false, delivered_slot)?;
-            self.assume_spatial_return(s, &mut out, fun, &parent, &transferred, |i| saved.get(i).cloned())?;
+            self.deliver_reference(s, &mut out, effect_args, &names, false, delivered_slot,
+                fun, |i| saved.get(i).cloned())?;
         } else {
             let post = self.model.call(s, "shared_scalar_exit", effect_args);
             out.push(assign_local(s, self.monitor.clone(), post));
@@ -2000,7 +2022,10 @@ impl Frame<'_> {
         names: &shared_return::Names,
         mutable: bool,
         slot: Option<&VarIdent>,
-    ) -> Option<Expr> {
+        fun: &Fun,
+        scalar_at: impl Fn(usize) -> Option<Expr>,
+    ) -> Option<()> {
+        let parent = effect_args.get(1)?.clone();
         let incoming = self.temp("loan_transferred_tag%");
         let (return_tag, post) = if self.loop_frame.is_some() {
             names.loop_result(s, self.model, effect_args)
@@ -2010,20 +2035,23 @@ impl Frame<'_> {
         let tag = var(s, &incoming, &return_tag.typ);
         out.push(bind(s, incoming, return_tag, Mode::Spec));
         out.push(assign_local(s, self.monitor.clone(), post));
+        // The postcondition describes the provider exit. Delivery creates a
+        // distinct child and may change permissions at the current watch.
+        self.assume_spatial_return(s, out, fun, &[parent], &tag, scalar_at)?;
         let delivered = self.temp("loan_delivered_ref%");
         self.retag(s, tag.clone(), &delivered, mutable, out);
         if let Some(slot) = slot {
             out.push(assign_local(s, slot.clone(), self.tag(s, &delivered)?));
         }
-        Some(tag)
+        Some(())
     }
 
     fn assume_spatial_return(
-        &self, s: &Span, out: &mut Vec<Stmt>, fun: &Fun, parent: &Expr, result: &Expr,
+        &self, s: &Span, out: &mut Vec<Stmt>, fun: &Fun, parents: &[Expr], result: &Expr,
         scalar_at: impl Fn(usize) -> Option<Expr>,
     ) -> Option<()> {
         if let Some(post) = self.model.spatial_posts.get(fun) {
-            for clause in post.instantiate(self.model, parent, result, scalar_at).ok()? {
+            for clause in post.instantiate(self.model, parents, result, &self.state(s), scalar_at).ok()? {
                 out.push(stmt(SpannedTyped::new(s, &unit_typ(), ExprX::AssertAssume {
                     is_assume: true, expr: self.when_admitted(s, clause), msg: None,
                 })));
@@ -2112,7 +2140,7 @@ impl Frame<'_> {
             let mut tags = HashMap::new();
             for step in &**actions {
                 if let LoanRecordStep::Through { slot: field, .. } = step {
-                    tags.insert(field.field.clone(), self.tag(s, self.stored.get(&slot)?.get(&field.field)?)?);
+                    tags.insert(field.field.clone(), self.field_tag(s, &slot, &field.field)?);
                 }
             }
             let (pre, post) = stored::relation(self.model, s, self.state(s), parent.clone(),
@@ -2156,9 +2184,8 @@ impl Frame<'_> {
         let result = var(s, &id, &e.typ);
         out.push(bind(s, id, call, Mode::Exec));
         if let Some(names) = return_names {
-            let transferred = self.deliver_reference(s, &mut out, vec![self.state(s), parent.clone(), name],
-                                                    &names, true, delivered_slot)?;
-            self.assume_spatial_return(s, &mut out, fun, &parent, &transferred, |i| scalar_operands.get(&i).cloned())?;
+            self.deliver_reference(s, &mut out, vec![self.state(s), parent.clone(), name],
+                &names, true, delivered_slot, fun, |i| scalar_operands.get(&i).cloned())?;
             return Some(mk_block(s, out, Some(result)));
         }
         if let Some(post)=nested_post {
@@ -2388,7 +2415,7 @@ impl Frame<'_> {
             let Some((base, first, end)) = super::surface::element_range(e) else {
                 return Ok(e.clone());
             };
-            let Some(Query::Span(r, ty)) = super::surface::query(base) else {
+            let Some(Query::Span((r, ty))) = super::surface::query(base) else {
                 return Ok(e.clone());
             };
             let s = &e.span;
@@ -2412,26 +2439,9 @@ impl Frame<'_> {
             Ok(e.clone())
         })?;
         crate::ast_visitor::map_expr_visitor(&projected, &|e| {
-            let observed = match super::surface::query(e) {
-                Some(Query::Span(r, ty)) => self.observed_tag(r, ty)
-                    .map(|t| self.model.call(&e.span, "span_of_tag", vec![t])),
-                Some(Query::Extent(r, ty)) => self.observed_tag(r, ty)
-                    .map(|t| self.model.call(&e.span, "extent_of_tag", vec![t])),
-                Some(Query::Permission(r, ty, write)) => self.observed_tag(r, ty)
-                    .map(|t| self.model.call(&e.span, "access_ok", vec![self.state(&e.span), t, mk_bool(&e.span, write)])),
-                Some(Query::Below((child, ct), (parent, pt))) => {
-                    self.observed_tag(child, ct).zip(self.observed_tag(parent, pt))
-                        .map(|(child, parent)| self.model.call(&e.span, "below_at_watch", vec![child, parent]))
-                }
-                Some(Query::Disjoint((p, t), (q, u))) => {
-                    self.observed_tag(p, t).zip(self.observed_tag(q, u))
-                        .map(|(left, right)| {
-                            let span = |p| self.model.call(&e.span, "span_of_tag", vec![p]);
-                            self.model.call(&e.span, "spans_disjoint", vec![span(left), span(right)])
-                        })
-                }
-                None => None,
-            };
+            let observed = super::surface::query(e)
+                .and_then(|q| q.bind(|(r, ty)| self.observed_tag(r, ty).ok_or(())).ok())
+                .map(|q| q.lower(self.model, &e.span, &self.state(&e.span)));
             Ok(observed.unwrap_or_else(|| e.clone()))
         })
     }
@@ -2840,6 +2850,11 @@ impl Frame<'_> {
                 ExprX::Assign { place: place.clone(), rhs: self.handle_value(rhs, &slot)?,
                     op: None, typ: typ.clone(), resolve: *resolve }
             }
+            ExprX::Assign { place, rhs, op: None, .. }
+                if matches!(&place.x, PlaceX::Field(..)) && is_borrowed_resource_type(&place.typ) =>
+            {
+                return self.replace_field(e, place, rhs);
+            }
             ExprX::Assign {
                 place,
                 rhs,
@@ -2879,6 +2894,7 @@ impl Frame<'_> {
                 let mutable = matches!(&*place.typ, TypX::MutRef(_));
                 self.retag(&place.span, self.tag(s, &operand)?, &saved, mutable, &mut out);
                 out.push(assign_local(s, tag_name(id), self.tag(s, &saved)?));
+                self.check_slice_width(s, id, &place.typ, &mut out)?;
                 if self.uninitialized_decls.contains(id) {
                     out.push(assign_local(s, ready_name(id), mk_bool(s, true)));
                     self.initialized_refs.insert(id.clone());
@@ -2926,6 +2942,9 @@ impl Frame<'_> {
             ExprX::Unary(op, operand) => ExprX::Unary(*op, self.expr(operand)?),
             ExprX::Binary(op, left, right) => {
                 ExprX::Binary(*op, self.expr(left)?, self.expr(right)?)
+            }
+            ExprX::Match(p, arms, irrefutable) => {
+                ExprX::Match(p.clone(), self.match_variant(p, arms)?, *irrefutable)
             }
             ExprX::If(c, y, n) => {
                 let c = self.expr(c)?;
@@ -3187,7 +3206,7 @@ fn enter_parameter(
                 stmts.push(bind(s, tag_name(&id), value.clone(), Mode::Spec));
                 frame.tags.insert(id.clone());
                 tags.insert(slot.field.clone(), value);
-                shadows.insert(slot.field.clone(), id);
+                shadows.insert(slot.field.clone(), stored::FieldValue::Incoming(id));
             }
         }
         frame.stored.insert(p.x.name.clone(), shadows);
@@ -3233,7 +3252,7 @@ fn enter_parameter(
                 ]);
                 domain = SpannedTyped::new(s, &bool_typ(), ExprX::Logical(LogicalOp::And, domain, condition));
                 frame.tags.insert(id.clone());
-                shadows.insert(field.clone(), id);
+                shadows.insert(field.clone(), stored::FieldValue::Incoming(id));
             }
             frame.stored.insert(p.x.name.clone(), shadows);
         }
@@ -3395,6 +3414,19 @@ pub(super) fn instrument(
                 }
             }
         }
+        // A local holder's reference fields are storage locations in their
+        // own right. Allocate the holder even if only its payload is borrowed.
+        if let ExprX::Block(stmts, _) = &e.x {
+            for st in stmts.iter() {
+                if let StmtX::Decl { pattern, .. } = &st.x
+                    && let PatternX::Var(b) = &pattern.x
+                    && let TypX::Datatype(dt, ..) = &*b.typ
+                    && model.stored_records.contains_key(dt)
+                {
+                    owners.insert(b.name.clone());
+                }
+            }
+        }
         writes_referent |=
             matches!(&e.x, ExprX::Assign { place, .. } if matches!(&place.x, PlaceX::DerefMut(_)));
         writes_element |= matches!(&e.x, ExprX::Assign { place, .. }
@@ -3460,6 +3492,7 @@ pub(super) fn instrument(
         owners,
         tags: HashSet::new(),
         stored: HashMap::new(),
+        variants: HashMap::new(),
         active: vec![],
         shared_owners: vec![],
         uninitialized_decls: HashSet::new(),

@@ -30,8 +30,8 @@ fn chain() {
         .fails()
         .counts(0, 1)
         .errors(&[
-            ("loan check: ending the argument protector must be permitted", "apply_lib_v2.rs:10:1", "{"),
             ("loan check: shared borrow must be permitted", "apply_lib_v2.rs:11:13", "f(x)"),
+            ("loan check: the callee must establish its monitor postcondition", "apply_lib_v2.rs:10:1", "{"),
         ])
         .coverage(&[
             ("apply", "shared_frame_body_instrumented"),
@@ -50,7 +50,7 @@ fn chain() {
         .succeeds()
         .counts(1, 0)
         .coverage(&[
-            ("uses", "missing_call_contract"),
+            ("uses", "local_frame_instrumented"),
         ])
         .sst(
             "uses",
@@ -59,8 +59,23 @@ fn chain() {
                 "loan check: the conversion of `providers::second_static` must refine the callback interface of the pointer type",
                 "loan check: the conversion of `providers::first` must refine the callback interface of the pointer type",
                 "loan check: the conversion of `providers::second_static` must refine the callback interface of the pointer type",
+                "loan check: allocation must be permitted",
+                "loan check: shared borrow must be permitted",
+                "loan check: shared borrow must be permitted",
+                "loan check: the call needs a live argument and a fresh activation for its internal loans",
+                "loan check: shared borrow must be permitted",
+                "loan check: shared borrow must be permitted",
+                "loan check: the call needs a live argument and a fresh activation for its internal loans",
+                "loan check: shared borrow must be permitted",
+                "loan check: shared borrow must be permitted",
+                "loan check: the call needs a live argument and a fresh activation for its internal loans",
+                "loan check: deallocation must be permitted",
             ],
-            &["shared_callback_choice", "shared_callback_entry", "shared_callback_exit", "shared_callback_tag", "shared_return_entry", "shared_return_exit", "shared_return_tag", "shared_static_entry", "shared_static_exit", "shared_static_tag"],
+            &[
+                "scalar_frame_post",
+                "shared_callback_refinement",
+                "shared_frame_entry",
+            ],
         ))
         .check();
 }
@@ -127,9 +142,8 @@ fn caller_borrow() {
         .check();
 }
 
-/// Callers of a provider crate verified without its source. caller_sound.rs drops no
-/// bound and verifies; caller_stale.rs drops an implied bound (rust#25860) and is rejected
-/// at the coercion by both checkers, because cross-crate residuals are not mapped yet.
+/// Import the residual, forward the dependency and check its local use.
+/// Lifetime checking rejects the invocation. The monitor detects the stale read.
 #[test]
 fn residual_callers() {
     case("residual_callers")
@@ -141,8 +155,8 @@ fn residual_callers() {
         .counts(3, 0)
         .coverage(&[
             ("first", "shared_scalar_return_instrumented"),
-            ("lifetime_translator", "returned_reference_needs_lowering"),
-            ("second", "returned_reference_needs_lowering"),
+            ("lifetime_translator", "shared_projection_instrumented"),
+            ("second", "shared_static_return_instrumented"),
         ]))
         .step(run(A, "caller_sound.rs").deps(&["provider"])
         .succeeds()
@@ -152,21 +166,34 @@ fn residual_callers() {
         .succeeds()
         .counts(1, 0)
         .coverage(&[
-            ("choose", "missing_call_contract"),
+            ("choose", "local_frame_instrumented"),
         ]))
         .step(run(A, "caller_stale.rs").deps(&["provider"])
         .fails()
-        .no_counts()
+        .counts(0, 0)
         .errors(&[
-            ("the coercion drops the implied bound `&'inp (): 'out` of `provider::lifetime_translator`; rustc does not check", "caller_stale.rs:14:70", "provider::lifetime_translator"),
+            ("lifetime may not live long enough", "caller_stale.rs:15:5", "f(&&(), x)"),
         ])
         .coverage(&[]))
         .step(run(B, "caller_stale.rs").deps(&["provider"])
+        .call("expand", "forwarded_dependency", 1, &[(1, 0)])
+        .call("stale", "bounded_local_use", 0, &[(0, 0)])
         .fails()
-        .no_counts()
+        .counts(1, 1)
         .errors(&[
-            ("the coercion drops the implied bound `&'inp (): 'out` of `provider::lifetime_translator`; rustc does not check", "caller_stale.rs:14:70", "provider::lifetime_translator"),
+            ("loan check: read must be permitted", "caller_stale.rs:22:5", "*r"),
         ])
-        .coverage(&[]))
+        .coverage(&[
+            ("expand", "shared_projection_instrumented"),
+            ("stale", "local_frame_instrumented"),
+        ]))
+        .variant("caller_stale.rs", "live.rs", &[("x = 2;", "")])
+        .step(run(B, "live.rs").deps(&["provider"]).succeeds().counts(2, 0)
+            .call("expand", "forwarded_dependency", 1, &[(1, 0)])
+            .call("stale", "bounded_local_use", 0, &[(0, 0)])
+            .coverage(&[
+                ("expand", "shared_projection_instrumented"),
+                ("stale", "local_frame_instrumented"),
+            ]))
         .check();
 }

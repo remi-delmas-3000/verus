@@ -1100,7 +1100,7 @@ pub fn instrument(
             };
             if model.spatial_posts.contains_key(&f.x.name)
                 && !status.scalar_effect().is_some_and(|e| e.access.returns_reference()) {
-                return Err(error(&f.span, "cannot check the public span postcondition without the return tag on every path"));
+                return Err(error(&f.span, "cannot check the public loan postcondition without the return tag on every path"));
             }
             if let Some(checked) = pointer_checks.get(&f.x.name) {
                 for (call, target, origin, coercion) in &checked.tracked {
@@ -1179,6 +1179,7 @@ pub fn instrument(
             let calls = pointer_checks.get(&f.x.name).map_or(&no_calls, |c| &c.edges);
             let body = retained::instrument(f, &body, info, &signatures, &types, &transfers, &shared_operands, &model, calls)?;
             let body = instrument_body(f, info, &body, &types)?;
+            let body = physical::reference_value::pack_locals(&body)?;
             Arc::make_mut(f).x.body = Some(body);
         } else if let Some(body) = &f.x.body {
             surface::reject_residual(body)?;

@@ -9,8 +9,8 @@
 //   ok_reads_then_owner_write   no UB
 //   ub_owner_write_in_loop      UB at the read `s = *r` in the second iteration
 //
-// The checker rejects the first function today, in mode L as well, although rustc accepts it
-// (known_gaps.rs). With the direct call `first(&a)` in place of `f(&a)` it verifies.
+// Mode L verifies the first function. A separate mode B control reads through r
+// once more after the owner write and must fail at that read.
 //
 // rustc's borrow check rejects the functions under `#[cfg(rustc_rejects)]`. The tests compile
 // them only with `--cfg rustc_rejects`.

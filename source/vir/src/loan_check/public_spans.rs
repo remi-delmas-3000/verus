@@ -1,4 +1,4 @@
-//! Spatial postconditions bind the referent at call entry and the reference in
+//! Loan postconditions bind incoming reference tags and the reference in
 //! the return place. The ordinary value encoding of a shared reference has
 //! neither identity. Keep the clauses separate from ordinary value ensures.
 use super::*;
@@ -30,11 +30,19 @@ pub fn take_spatial_ensures(f: &mut FunctionX) -> Exprs {
     Arc::new(spatial)
 }
 
+#[derive(Clone, Copy)]
+enum Endpoint {
+    Input(usize),
+    Result,
+}
+
 pub(super) struct Contract {
     clauses: Exprs,
-    result: VarIdent,
+    // Compiler-only placeholders in the checked formula. Resolve these
+    // against the actual Ptr operands, never the source reference values.
+    observations: HashMap<VarIdent, surface::Observation<Endpoint>>,
     formals: Vec<VarIdent>,
-    input: usize,
+    input_count: usize,
 }
 
 fn shared(t: &Typ) -> Option<&Typ> {
@@ -94,45 +102,63 @@ fn scalar(t: &Typ) -> bool {
 impl Contract {
     pub(super) fn new(f: &Function, clauses: &Exprs) -> Result<Self, VirErr> {
         let params = &f.x.params;
-        let mut sources = params.iter().enumerate().filter(|(_, p)| reference(&p.x.typ));
+        let sources: Vec<_> =
+            params.iter().filter(|p| reference(&p.x.typ)).map(|p| &p.x.name).collect();
         let supported = matches!(f.x.kind, FunctionKind::Static)
             && reference(&f.x.inner_ret.x.typ)
             && f.x.typ_params.is_empty()
             && params
                 .iter()
                 .all(|p| p.x.mode == Mode::Exec && (reference(&p.x.typ) || scalar(&p.x.typ)));
-        let input = sources.next().map(|(i, _)| i).filter(|_| supported && sources.next().is_none())
-            .ok_or_else(|| error(&clauses[0].span,
-                "an exported span binding currently needs one reference parameter and a reference result"))?;
+        if !supported || sources.is_empty() {
+            return Err(error(
+                &clauses[0].span,
+                "a loan postcondition needs a direct function with reference inputs, optional scalars and a reference result",
+            ));
+        }
         let result = &f.x.inner_ret.x.name;
-        let src = &params[input].x.name;
         let mut templates = Vec::new();
+        let observations = std::cell::RefCell::new(HashMap::new());
         for clause in clauses.iter() {
-            // Replace entire observations before visiting the read places inside
-            // them as scalar terms. Never use a Rust reference as an SMT span.
+            surface::positive_clauses(clause)?;
             let spans = map_expr_visitor(clause, &|e| {
+                // Postorder traversal leaves tag projections for below_tags.
+                if surface::tag_projection(e).is_some() {
+                    return Ok(e.clone());
+                }
                 let Some(q) = surface::query(e) else {
                     if surface::is_observation(e) {
                         return Err(error(
                             &e.span,
-                            "unbound observation in the public span postcondition",
+                            "unbound observation in the public loan postcondition",
                         ));
                     }
                     return Ok(e.clone());
                 };
-                let surface::Query::Span(arg, target) = q else {
-                    return Err(error(
-                        &e.span,
-                        "this public postcondition supports span observations",
-                    ));
-                };
-                let id = referent(arg, target, src, result)
-                    .filter(|v| *v == result || *v == src)
-                    .ok_or_else(|| {
-                    error(&arg.span, "a public span must name the incoming reference or the result")
+                let bound = q.bind(|(arg, target)| {
+                    // Index the reference operands in declaration order. A
+                    // lifetime or equal pointee value cannot choose a lender.
+                    for (i, src) in sources.iter().enumerate() {
+                        match referent(arg, target, src, result) {
+                            Some(v) if v == *src => return Ok(Endpoint::Input(i)),
+                            Some(v) if v == result => return Ok(Endpoint::Result),
+                            _ => {}
+                        }
+                    }
+                    Err(error(
+                        &arg.span,
+                        "a public loan clause must name an incoming reference or the result",
+                    ))
                 })?;
-                Ok(e.new_x(ExprX::Var(id.clone())))
+                let mut bindings = observations.borrow_mut();
+                let key = VarIdent(
+                    Arc::new("loan_observation%".into()),
+                    VarIdentDisambiguate::VirTemp(bindings.len() as u64),
+                );
+                bindings.insert(key.clone(), bound);
+                Ok(e.new_x(ExprX::Var(key)))
             })?;
+            surface::reject_residual(&spans)?;
             let pure = map_expr_visitor(&spans, &|e| {
                 fn place(p: &Place) -> Result<Expr, VirErr> {
                     let x = match &p.x {
@@ -169,24 +195,22 @@ impl Contract {
                     | ExprX::UnaryOpr(UnaryOpr::Field(_), _)
                     | ExprX::If(_, _, Some(_)) => Ok(e.clone()),
                     _ => {
-                        Err(error(&e.span, "unsupported expression in a public span postcondition"))
+                        Err(error(&e.span, "unsupported expression in a public loan postcondition"))
                     }
                 }
             })?;
             crate::ast_visitor::expr_visitor_check(&pure, &mut |_, e| {
                 if let ExprX::Var(id) = &e.x {
-                    let geometry = (id == src || id == result)
-                        && matches!(&*e.typ, TypX::Datatype(Dt::Path(p), ..)
-                            if p == &crate::path!(CrateId::Vstd => "loans", "Span"));
+                    let observation = observations.borrow().contains_key(id);
                     let value = params.iter().any(|p| {
                         p.x.name == *id
                             && scalar(&p.x.typ)
                             && crate::ast_util::types_equal(&p.x.typ, &e.typ)
                     });
-                    if !geometry && !value {
+                    if !observation && !value {
                         return Err(error(
                             &e.span,
-                            "unbound value in the public span postcondition",
+                            "unbound value in the public loan postcondition",
                         ));
                     }
                 }
@@ -196,8 +220,8 @@ impl Contract {
         }
         Ok(Self {
             clauses: Arc::new(templates),
-            result: result.clone(),
-            input,
+            observations: observations.into_inner(),
+            input_count: sources.len(),
             formals: params.iter().map(|p| p.x.name.clone()).collect(),
         })
     }
@@ -205,24 +229,36 @@ impl Contract {
     pub(super) fn instantiate(
         &self,
         model: &physical::Model,
-        input: &Expr,
+        inputs: &[Expr],
         ret: &Expr,
+        exit: &Expr,
         scalar_at: impl Fn(usize) -> Option<Expr>,
     ) -> Result<Vec<Expr>, VirErr> {
+        if inputs.len() != self.input_count {
+            return Err(error(
+                &ret.span,
+                "missing reference input for the public loan postcondition",
+            ));
+        }
         self.clauses
             .iter()
             .map(|clause| {
                 map_expr_visitor(clause, &|e| {
                     let ExprX::Var(id) = &e.x else { return Ok(e.clone()) };
-                    if id == &self.result || id == &self.formals[self.input] {
-                        let tag = if id == &self.result { ret } else { input };
-                        return Ok(model.call(&e.span, "span_of_tag", vec![tag.clone()]));
+                    if let Some(q) = self.observations.get(id) {
+                        let actual = q.clone().bind(|endpoint| -> Result<Expr, VirErr> {
+                            Ok(match endpoint {
+                                Endpoint::Input(i) => inputs[i].clone(),
+                                Endpoint::Result => ret.clone(),
+                            })
+                        })?;
+                        return Ok(actual.lower(model, &e.span, exit));
                     }
                     self.formals.iter().position(|v| v == id).and_then(&scalar_at).ok_or_else(
                         || {
                             error(
                                 &e.span,
-                                "cannot bind an operand of the public span postcondition",
+                                "cannot bind an operand of the public loan postcondition",
                             )
                         },
                     )

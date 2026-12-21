@@ -429,10 +429,8 @@ fn pointer_field() {
         .check();
 }
 
-/// A reference returned through a function pointer and read in a loop. Modes L and B reject
-/// the safe function, which rustc accepts, at the read in the loop and at the loop invariant
-/// (`known_gaps::gap_composed_pointer_loop`); after a direct call the same loop verifies. Mode B
-/// rejects the unsafe function at the read Miri flags, and also at the owner write.
+/// The loop preserves a pointer result across repeated reads. Writing its
+/// owner is allowed after the last use. Either later read must fail.
 #[test]
 fn pointer_loop() {
     case("composed_pointer_loop")
@@ -451,16 +449,8 @@ fn pointer_loop() {
         )
         .step(
             run(L, "pointer_loop.rs")
-                .fails()
-                .counts(3, 1)
-                .errors(&[
-                    ("loan check: read must be permitted", "pointer_loop.rs:37:13", "*r"),
-                    (
-                        "invariant not satisfied at end of loop body",
-                        "pointer_loop.rs:32:5",
-                        "while i < 2",
-                    ),
-                ])
+                .succeeds()
+                .counts(4, 0)
                 .coverage(&[
                     ("first", "shared_scalar_return_instrumented"),
                     ("main", "value_callee_preserves_monitor"),
@@ -471,16 +461,9 @@ fn pointer_loop() {
             run(B, "pointer_loop.rs")
                 .args(&["--cfg", "rustc_rejects"])
                 .fails()
-                .counts(4, 2)
+                .counts(4, 1)
                 .errors(&[
-                    ("loan check: read must be permitted", "pointer_loop.rs:37:13", "*r"),
-                    (
-                        "invariant not satisfied at end of loop body",
-                        "pointer_loop.rs:32:5",
-                        "while i < 2",
-                    ),
                     ("loan check: read must be permitted", "pointer_loop.rs:56:13", "*r"),
-                    ("loan check: write must be permitted", "pointer_loop.rs:57:9", "a"),
                 ])
                 .coverage(&[
                     ("first", "shared_scalar_return_instrumented"),
@@ -493,27 +476,11 @@ fn pointer_loop() {
             run(C, "pointer_loop.rs")
                 .args(&["--cfg", "rustc_rejects"])
                 .fails()
-                .counts(2, 4)
+                .counts(3, 2)
                 .errors(&[
-                    ("loan check: read must be permitted", "pointer_loop.rs:37:13", "*r"),
-                    (
-                        "invariant not satisfied at end of loop body",
-                        "pointer_loop.rs:32:5",
-                        "while i < 2",
-                    ),
-                    (
-                        "loan check: shared borrow must be permitted",
-                        "pointer_loop.rs:29:13",
-                        "f(&a)",
-                    ),
+                    ("loan check: shared borrow must be permitted", "pointer_loop.rs:29:13", "f(&a)"),
                     ("invariant not satisfied before loop", "pointer_loop.rs:32:5", "while i < 2"),
-                    ("loan check: read must be permitted", "pointer_loop.rs:56:13", "*r"),
-                    ("loan check: write must be permitted", "pointer_loop.rs:57:9", "a"),
-                    (
-                        "loan check: shared borrow must be permitted",
-                        "pointer_loop.rs:48:13",
-                        "f(&a)",
-                    ),
+                    ("loan check: shared borrow must be permitted", "pointer_loop.rs:48:13", "f(&a)"),
                     ("invariant not satisfied before loop", "pointer_loop.rs:51:5", "while i < 2"),
                 ])
                 .coverage(&[
@@ -523,5 +490,13 @@ fn pointer_loop() {
                     ("ub_owner_write_in_loop", "local_frame_instrumented"),
                 ]),
         )
+        .variant("pointer_loop.rs", "after_write.rs", &[("a = 3;\n    s", "a = 3;\n    *r")])
+        .step(run(B, "after_write.rs").fails().counts(3, 1)
+            .errors(&[("loan check: read must be permitted", "after_write.rs:41:5", "*r")])
+            .coverage(&[
+                ("first", "shared_scalar_return_instrumented"),
+                ("main", "value_callee_preserves_monitor"),
+                ("ok_reads_then_owner_write", "local_frame_instrumented"),
+            ]))
         .check();
 }

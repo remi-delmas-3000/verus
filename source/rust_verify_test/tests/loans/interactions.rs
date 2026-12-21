@@ -102,7 +102,7 @@ fn pointer_transfers() {
                 ("raw_mut", "pointer_flow_instrumented"),
                 ("boxed", "pointer_flow_instrumented"),
                 ("route", "pointer_flow_instrumented"),
-            ]).transfer("route", &[
+            ]).wrapped("raw_mut", &["transfer"]).wrapped("raw_const", &["transfer"]).transfer("route", &[
                 ("Shared", 0), ("Mutable", 1), ("RawConst", 3), ("RawMut", 2), ("Boxed", 4),
             ]))
         .step(run(B, client).deps(&["routing"]).succeeds().counts(3, 0).coverage(coverage)

@@ -273,6 +273,8 @@ pub(crate) struct MappedConditions {
 struct Mapping<'tcx> {
     occurrences: Vec<(LoanLifetime, LoanOccurrence)>,
     captures: Vec<ty::Region<'tcx>>,
+    // Display only. The occurrence and exported residual retain the binder index.
+    early_names: std::collections::BTreeMap<u32, String>,
 }
 
 fn flip(v: LoanVariance) -> LoanVariance {
@@ -286,7 +288,11 @@ fn flip(v: LoanVariance) -> LoanVariance {
 impl<'tcx> Mapping<'tcx> {
     fn classify(&mut self, r: ty::Region<'tcx>) -> LoanLifetime {
         match r.kind() {
-            ty::ReBound(..) | ty::ReStatic | ty::ReEarlyParam(_) => lifetime(r),
+            ty::ReBound(..) | ty::ReStatic => lifetime(r),
+            ty::ReEarlyParam(p) => {
+                self.early_names.entry(p.index).or_insert_with(|| p.name.to_string());
+                lifetime(r)
+            }
             ty::ReErased => LoanLifetime::Unrepresented,
             _ => {
                 let i = self.captures.iter().position(|x| *x == r).unwrap_or_else(|| {
@@ -421,7 +427,7 @@ pub(crate) fn mapped_conditions<'tcx>(
     if sig.inputs.len() != ptr.inputs().len() {
         return Err("the pointer type has a different number of parameters".into());
     }
-    let mut map = Mapping { occurrences: vec![], captures: vec![] };
+    let mut map = Mapping { occurrences: vec![], captures: vec![], early_names: Default::default() };
     for (i, (t, p)) in sig.inputs.iter().zip(ptr.inputs()).enumerate() {
         map.walk(t, *p, &[P::Input(i)], Contravariant, 0)?;
     }
@@ -430,7 +436,7 @@ pub(crate) fn mapped_conditions<'tcx>(
         LoanLifetime::Bound(_, v) => names.get(*v as usize).cloned().unwrap_or_else(|| format!("'_{v}")),
         LoanLifetime::Static => "'static".to_string(),
         LoanLifetime::Captured(i) => format!("{}", map.captures[*i as usize]),
-        LoanLifetime::Early(i) => format!("'early{i}"),
+        LoanLifetime::Early(i) => map.early_names.get(i).cloned().unwrap_or_else(|| format!("'early{i}")),
         LoanLifetime::Unrepresented => "'_".to_string(),
     };
     let mut out = MappedConditions {

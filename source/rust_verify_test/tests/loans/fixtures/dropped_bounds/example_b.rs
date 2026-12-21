@@ -1,4 +1,4 @@
-// Example B of RUSTC-LIFETIME-HOLE.md (docs/loans) with a verified expand_mut.
+// Dropped lifetime bound with a verified expand_mut.
 use vstd::prelude::*;
 
 verus! {

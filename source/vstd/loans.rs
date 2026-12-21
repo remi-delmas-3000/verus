@@ -105,7 +105,21 @@ pub uninterp spec fn returns_argument<T>(result: &T, input: &T) -> bool;
 /// A single choice determines both the outgoing monitor and the result tag.
 pub uninterp spec fn returns_argument_or_static<T>(result: &T, input: &T) -> bool;
 
-/// The compiler resolves this observation against the reference's shadow tag.
+/// Opaque operand for loan clauses. The verifier consumes the projection
+/// before value equality can identify references with different lenders.
+pub ghost struct Tag { token: int }
+
+pub uninterp spec fn tag<T: ?Sized>(r: &T) -> Tag;
+
+pub uninterp spec fn below_tags(child: Tag, parent: Tag) -> bool;
+
+pub uninterp spec fn same_alloc<T: ?Sized, U: ?Sized>(p: &T, q: &U) -> bool;
+
+pub open spec fn same_alloc_of(p: Ptr, q: Ptr) -> bool {
+    p.alloc == q.alloc
+}
+
+/// The compiler resolves this observation against the reference's Ptr.
 pub uninterp spec fn span<T: ?Sized>(r: &T) -> Span;
 
 /// The allocation bounds carried by the reference's tag.

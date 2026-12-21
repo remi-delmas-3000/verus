@@ -1,5 +1,15 @@
 //! Keep the tag stored in a reference field separate from the holder's tag.
 use super::*;
+use crate::ast_util::{mk_tuple, mk_tuple_field_opr};
+
+#[derive(Clone)]
+pub(super) enum FieldValue {
+    // A parameter contract supplies the incoming Ptr independently.
+    Incoming(VarIdent),
+    // The location of this pair is stable across updates and reborrows.
+    Local(VarIdent, Typ),
+}
+
 
 pub(super) struct Slot {
     pub field: Ident,
@@ -37,10 +47,53 @@ pub(super) fn shapes(
 }
 
 impl Frame<'_> {
+    pub(super) fn field_tag(&self, s: &Span, holder: &VarIdent, field: &Ident) -> Option<Expr> {
+        match self.stored.get(holder)?.get(field)? {
+            FieldValue::Incoming(id) => self.tag(s, id),
+            FieldValue::Local(id, ty) => {
+                let project = UnaryOpr::Field(mk_tuple_field_opr(2, 1));
+                Some(SpannedTyped::new(s, &self.model.operations["owner"].1,
+                    ExprX::UnaryOpr(project, var(s, id, ty))))
+            }
+        }
+    }
+
     pub(super) fn inherit_fields(&mut self, src: &VarIdent, dest: &VarIdent) {
         if let Some(fields) = self.stored.get(src).cloned() {
             self.stored.insert(dest.clone(), fields);
         }
+    }
+
+    /// The RHS is evaluated before the slot access. Keep the assignment and
+    /// replacement of its Ptr in the same block, including inside branches.
+    /// Restrict this to local holders. Updating a caller's slot also needs
+    /// an exported store effect.
+    pub(super) fn replace_field(&mut self, e: &Expr, place: &Place, rhs: &Expr) -> Option<Expr> {
+        let PlaceX::Field(field, base) = &place.x else { return None };
+        let PlaceX::Local(local) = &base.x else { return None };
+        let FieldValue::Local(slot, _) = self.stored.get(local)?.get(&field.field)?.clone() else {
+            return None;
+        };
+        let s = &e.span;
+        let operand = self.temp("loan_field_rhs%");
+        let (mut out, init) = self.reference_initializer(&PlaceX::spec_temporary(rhs.clone()), &operand)?;
+        let PlaceX::Temporary(value) = &init.x else { return None };
+        let mut assignment = e.clone();
+        let ExprX::Assign { rhs, place: dest, .. } = &mut Arc::make_mut(&mut assignment).x else {
+            return None;
+        };
+        *rhs = value.clone();
+        let checks = self.place_access(place, true)?;
+        *dest = place.new_x(PlaceX::WithExpr(mk_block(s, checks, None), place.clone()));
+        out.push(stmt(assignment));
+        let child = self.temp("loan_field_child%");
+        self.retag(s, self.tag(s, &operand)?, &child, matches!(&*place.typ, TypX::MutRef(_)), &mut out);
+        let value = SpannedTyped::new(s, &place.typ, ExprX::UnaryOpr(
+            UnaryOpr::Field(field.clone()), var(s, local, &base.typ)));
+        let pair = mk_tuple(s, &Arc::new(vec![value, self.tag(s, &child)?]));
+        out.push(assign_local(s, slot, pair));
+        self.readable_origins.clear();
+        Some(mk_block(s, out, None))
     }
 
     pub(super) fn stored_record(
@@ -63,7 +116,7 @@ impl Frame<'_> {
                     self.reference_initializer(&PlaceX::spec_temporary(source.clone()), &id)?;
                 out.extend(setup);
                 let PlaceX::Temporary(v) = &place.x else { return None };
-                operands.insert(field.name.clone(), id.clone());
+                operands.insert(field.name.clone(), (id.clone(), v.typ.clone()));
                 v.clone()
             } else {
                 self.expr(source)?
@@ -90,10 +143,14 @@ impl Frame<'_> {
         }
         let mut slots = HashMap::new();
         for reference in refs {
-            let tag = self.tag(&value.span, operands.get(&reference.field)?)?;
-            let slot = self.temp("loan_stored_field%");
-            self.retag(&value.span, tag, &slot, reference.mutable, out);
-            slots.insert(reference.field.clone(), slot);
+            let (operand, typ) = operands.get(&reference.field)?;
+            let s = &value.span;
+            let child = self.temp("loan_stored_field%");
+            self.retag(s, self.tag(s, operand)?, &child, reference.mutable, out);
+            let slot = self.temp("loan_ref%stored");
+            let pair = mk_tuple(s, &Arc::new(vec![var(s, operand, typ), self.tag(s, &child)?]));
+            slots.insert(reference.field.clone(), FieldValue::Local(slot.clone(), pair.typ.clone()));
+            out.push(bind(s, slot, pair, Mode::Spec));
         }
         self.stored.insert(local.clone(), slots);
         Some(())

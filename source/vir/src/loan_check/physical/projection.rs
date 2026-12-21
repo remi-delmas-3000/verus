@@ -206,7 +206,7 @@ pub(super) fn invoke(
     let id = frame.temp("loan_call_result%");
     let result = var(s, &id, &e.typ);
     out.push(bind(s, id, e.new_x(ExprX::Call {
-        target: target.clone(), args: Arc::new(saved), post_args, body: None,
+        target: target.clone(), args: Arc::new(saved.clone()), post_args, body: None,
     }), Mode::Exec));
     let next = arbitrary(frame, s, &mut out, "loan_return_state%", "initial_state");
     let tag = arbitrary(frame, s, &mut out, "loan_transferred_tag%", "owner");
@@ -234,6 +234,8 @@ pub(super) fn invoke(
         is_assume: true, expr: frame.when_admitted(s, clause), msg: None,
     })));
     out.push(assign_local(s, frame.monitor.clone(), next));
+    let fun = super::super::retained::resolved_callee(target)?;
+    frame.assume_spatial_return(s, &mut out, fun, &parents, &tag, |i| saved.get(i).cloned())?;
     let transferred = if model.control {
         arbitrary(frame, s, &mut out, "loan_unconstrained_tag%", "owner")
     } else { tag };

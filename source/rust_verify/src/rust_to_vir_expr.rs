@@ -2003,7 +2003,7 @@ fn fn_pointer_coercion_to_vir<'tcx>(
     let x = ExprX::UnaryOpr(UnaryOpr::ToDyn(callable_vir_ty, impl_paths), arg);
     let expr_typ = bctx.mid_ty_to_vir(expr.span, &fn_ptr_ty)?;
     let e = bctx.spanned_typed_new(expr.span, &expr_typ, x);
-    // Rules FP1 and FP2 (IMPLEMENTATION-DESIGN.md, "Function-pointer coercions").
+    // Record implied lifetime requirements lost in the pointer conversion.
     let dropped = crate::loan_signature::dropped_bounds(tcx, callable_ty);
     if !dropped.is_empty() {
         let name = match callable_ty.kind() {
