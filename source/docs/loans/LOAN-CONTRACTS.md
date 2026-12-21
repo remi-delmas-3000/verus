@@ -76,7 +76,7 @@ must remain shared after substitution of actuals for formals.
 
 | Primitive | Result and interpretation |
 | --- | --- |
-| `tag(r)` | Opaque Tag from the same Ptr used for r. No memory event. Currently use directly inside `below_tags`. |
+| `tag(r)` | Opaque Tag from the same PtrInfo used for r. No memory event. Currently use directly inside `below_tags`. |
 | `below(c,p)`, `below_tags(tag(c),tag(p))` | Universal ancestry including self. The [local test](../../vstd/loans.rs#L139) checks common allocation and inheritance of each selected ancestor bit. This does not imply equal spans or current readability. |
 | `span(r)`, `extent(r)` | Shared Span with allocation identity and half-open offsets. Compare spans as geometry. |
 | `same_alloc(a,b)`, `disjoint(a,b)` | Shared Boolean. Empty spans are disjoint. Disjoint fields may share an allocation. |
@@ -109,7 +109,7 @@ counterexamples](README.md#why-positivity-alone-is-insufficient).
 
 ## Span, extent and slice metadata
 
-**Stage 2 decision.** Use the existing [ghost `loans::Ptr`](../../vstd/loans.rs#L56) as the tag field of all four wrappers. Keep both byte intervals explicitly. The public `Tag` is an opaque view of this record. Do not introduce a second location record or a separate table of slice bounds.
+**Stage 2 decision.** Use `loans::PtrInfo` as the information field of all four wrappers. This is the proposed name of the current [ghost `loans::Ptr`](../../vstd/loans.rs#L56). The [VIR design](IMPLEMENTATION.md#reference-values-in-vir) defines the projections and erasure rules. Keep both byte intervals explicitly. The public `Tag` is an opaque view of this record. Do not introduce a second location record or a separate table of slice bounds.
 
 | Information | Representation | Source of truth |
 | --- | --- | --- |
@@ -201,7 +201,13 @@ For two sequential operations, the postcondition relates the input to the output
 
 ## Worked entry requirement and transition
 
-The first extension should support a named direct reader.
+The [scalar reader](../../rust_verify_test/tests/loans/fixtures/clauses/reader.rs)
+is supported in Stage 2.3. Use a checked monomorphic direct function with
+one named shared scalar input and a scalar result. Additional by-value
+scalar inputs may precede or follow it. Supply the requirement alone or
+as a top-level conjunct alongside ordinary value requirements. The current
+entry grammar excludes `writable`, guarded permissions and multiple reference
+inputs. The transition notation below remains a proposal.
 
 ```text
 fn read(p: &u32) -> (v: u32)
@@ -209,7 +215,15 @@ fn read(p: &u32) -> (v: u32)
     ensures v == *p,
 ```
 
-The caller checks readability before the entry retag. The provider must
+The caller checks readability after evaluation and before the entry retag.
+The [boundary proof](../../rust_verify_test/tests/loans/fixtures/clauses/reader_boundary.rs)
+shows that the existing shared scalar domain implies the requirement. The
+provider proves this implication on its incoming path. Thus the clause makes
+an existing safety premise explicit. In the [stale client](../../rust_verify_test/tests/loans/fixtures/clauses/reader_client.rs)
+the implicit argument reborrow already fails. The dead-owner control exercises
+the lowered read predicate directly to isolate the failing state.
+
+The provider must
 still prove that the retag is legal, that it may read the new protected path
 and that its release is safe. A scalar result needs no returned path. It
 still needs the implicit effects. The absence of an explicit transition

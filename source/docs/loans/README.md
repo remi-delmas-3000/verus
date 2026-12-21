@@ -1,6 +1,6 @@
 # Verifying aliasing in unsafe Rust with demonic loan monitoring
 
-*Design and implementation in Verus · Stage 2.2 · December 2026*
+*Design and implementation in Verus · Stage 2.3 · December 2026*
 
 Imagine a buffer library with a safe public interface. A client borrows an element for reading. Inside the library, unsafe code has kept another way to reach the same storage, a raw pointer. Before the client reads again, the implementation writes the old value back through that pointer. The length, address and contents of the buffer are unchanged. Is the client's read still permitted?
 
@@ -541,14 +541,14 @@ Consider a function that returns a mutable reference to a field. The caller can 
 
 ### Extend the existing value representation
 
-The following are the required logical components. The current [VIR implementation](../../vir/src/loan_check/physical/reference_value.rs) realizes the product on supported paths in the verification copy. VIR is the typed Verus intermediate representation. This pass leaves Rust's executable types and calling convention unchanged.
+The following are the required logical components. The current [packing pass](../../vir/src/loan_check/physical/reference_value.rs) combines selected values with ghost locals after instrumentation. The [target VIR design](IMPLEMENTATION.md#reference-values-in-vir) makes these components available before instrumentation. VIR is the typed Verus intermediate representation. This pass leaves Rust's executable types and calling convention unchanged.
 
 | Source type | Components carried together |
 | --- | --- |
-| `&mut T` | Existing mutable wrapper with current and future projections, plus a ghost `Ptr`. Preserve `old` and `final`. |
-| `&T` | Existing shared value and metadata, plus a ghost `Ptr`. |
-| `*mut T` | Mutable raw pointer value, including any wide-pointer metadata, plus a ghost `Ptr`. |
-| `*const T` | Const-qualified raw pointer value and metadata, plus a ghost `Ptr`. |
+| `&mut T` | Existing mutable wrapper with current and future projections, plus a ghost `PtrInfo`. Preserve `old` and `final`. |
+| `&T` | Existing shared value and metadata, plus a ghost `PtrInfo`. |
+| `*mut T` | Mutable raw pointer value, including any wide-pointer metadata, plus a ghost `PtrInfo`. |
+| `*const T` | Const-qualified raw pointer value and metadata, plus a ghost `PtrInfo`. |
 
 A write to `*m` updates the current component. It preserves m's own tag and future component. A reborrow creates a child. A raw qualifier cast preserves provenance without granting write access. A move transports the associated record. A copy follows the retag rule for that operation. Equal pointee values do not make two tags interchangeable.
 
@@ -560,7 +560,7 @@ The target is composition through ordinary field and variant operations. Current
 
 ## Tags, spans and allocation extents
 
-A pointer needs more than a numeric address. The ghost [`loans::Ptr`](../../vstd/loans.rs#L56) combines four facts. Its tag is a dynamic loan identity. Its two ancestry bits relate that loan to the current watch. Its span describes the referent. Its extent describes the allocation containing the referent.
+A pointer needs more than a numeric address. The ghost record, currently [`loans::Ptr`](../../vstd/loans.rs#L56) and called `PtrInfo` in the design, combines four facts. Its tag is a dynamic loan identity. Its two ancestry bits relate that loan to the current watch. Its span describes the referent. Its extent describes the allocation containing the referent.
 
 | Field | Meaning | When it changes |
 | --- | --- | --- |
@@ -585,21 +585,45 @@ Keep offsets in allocation coordinates. Starting the middle row again at zero wo
 
 Preserve `hi - lo = count × stride` wherever the layout applies. With five zero-sized elements the span is empty, but splitting at index six is still invalid. Preserve the count as metadata and check the index separately. Reading raw slice metadata must not read the pointee. Check offset arithmetic, allocation bounds and the access permission independently.
 
-## Where the tag lives in VIR
+## What a Verus decoration can carry
 
-**Target representation.** Give every reference and raw pointer in the instrumented verification copy a typed wrapper. Keep the original payload operations. Add one ghost field holding the complete `loans::Ptr`. Its `tag` field supplies the dynamic identity. The public [`loans::Tag`](../../vstd/loans.rs#L110) is an opaque view for contract clauses. Storing another independently assignable tag would allow the two identities to disagree.
-
-Read V below as the translation of a type, applied recursively to its reference-bearing parts. These are logical layouts. The constructors on the right are proposed names for compiler operations.
+Take two independent integers x and y, both equal to 7. Borrow each through a shared reference. The types of a and b agree. In ordinary Verus the specification can also equate their values. Yet writing to x can invalidate a while leaving b usable.
 
 ```text
-V(&mut T)   = Mut( MutRef<V(T)>, ptr )
-                     ├─ current : V(T)
-                     └─ future  : V(T)
-V(&T)       = Shared( shared payload of V(T), ptr )
-V(*mut T)   = RawMut( raw address and metadata, ptr )
-V(*const T) = RawConst( raw address and metadata, ptr )
+                       Source VIR                  Ordinary value
+a = &x                 Decorate(Ref, u32)          7
+b = &y                 Decorate(Ref, u32)          7
 
-ptr : loans::Ptr
+                       Loan verification value     Erase
+a                      (7, info for x)         ──► 7
+b                      (7, info for y)         ──► 7
+```
+
+Mainline [keeps decorations in type identifiers](../../vir/src/sst_to_air.rs#L326) where needed for generic reasoning. It can [erase a decoration from the value sort](../../vir/src/sst_to_air.rs#L178). Giving the type a new decoration would give both references the same decoration. Applying a function to the erased 7 would also give the same answer twice.
+
+### Preserve the distinction before it disappears
+
+In the verification copy, form one typed value at each producer. Ordinary value reasoning sees its erasure. The loan checker sees the original path. An equality proof about the two integers must never let the solver replace the information for x with the information for y.
+
+The [proposed VIR interface](IMPLEMENTATION.md#reference-values-in-vir) extends the existing mutable operations and makes the shared dereference explicit for instrumentation. It keeps Verus's [raw pointer view](../../vstd/raw_ptr.rs#L91), including address, abstract provenance and metadata. A Tree Borrows loan name identifies a particular path through an allocation. Several such paths can have the same address.
+
+### A check on the translation
+
+Run an ordinary operation on the erased inputs. Separately run the instrumented operation on the complete inputs, then erase its output. For an admitted deterministic operation the ordinary results and stores must agree. For example, replacing a with b can leave the integer 7 unchanged while changing which subsequent write would disable the reference. The reference migration must establish this property recursively through fields, variants and mutable updates.
+
+## Where the tag lives in VIR
+
+**Target representation.** Give every reference and raw pointer in the instrumented verification copy a typed wrapper. Keep the original payload operations. Add one ghost field holding the complete `loans::PtrInfo`. Its `tag` field supplies the dynamic identity. The public [`loans::Tag`](../../vstd/loans.rs#L110) is an opaque view for contract clauses. Storing another independently assignable tag would allow the two identities to disagree.
+
+V is the proposed verification representation. These are its logical projections. The compiler preserves the original ordinary value and supplies evidence for its reference-bearing parts.
+
+```text
+V(&mut T)     current : V(T)    future : V(T)    info : PtrInfo
+V(&T)         value   : V(T)                     info : PtrInfo
+V(*mut T)     value   : original *mut T          info : PtrInfo
+V(*const T)   value   : original *const T        info : PtrInfo
+
+info : loans::PtrInfo
   ├─ tag : Loan                  dynamic identity
   ├─ under, under_t              relative to W and T
   └─ alloc, lo, hi, alo, ahi     geometry
@@ -610,10 +634,10 @@ For raw pointers, retain the pointee type as type information. Constructing the 
 ### Projections have different clients
 
 - **Value reasoning** uses the original payload. Preserve the existing entry snapshot for `old` and the prophecy interpretation of `final`. Neither operation creates a new loan.
-- **Instrumentation** projects the complete Ptr before losing the typed path. Use it with the current Mon. Putting permissions inside each copy would let an old copy keep a stale permission after a write elsewhere.
+- **Instrumentation** projects the complete PtrInfo before losing the typed path. Use it with the current Mon. Putting permissions inside each copy would let an old copy keep a stale permission after a write elsewhere.
 - **Contracts** resolve `tag(r)` from the same wrapper for ancestry checks. Resolve span and extent from its geometry. Do this before ordinary equality can identify equal payloads. The public token cannot expose the chosen W or T.
 
-The four [VIR type cases](../../vir/src/loan_check/physical/reference_value.rs#L11) are `MutRef`, a `Ref` decoration, primitive `Ptr` and a `ConstPtr` decoration. VIR's primitive raw pointer and the ghost record named `loans::Ptr` have different jobs.
+The four [VIR type cases](../../vir/src/loan_check/physical/reference_value.rs#L11) are `MutRef`, a `Ref` decoration, primitive `Ptr` and a `ConstPtr` decoration. These are the source types. The private wrapper belongs to the verification copy.
 
 ## Construct, project and update a wrapper
 
@@ -621,14 +645,14 @@ Use the same operations for a local, a function parameter and a field selected b
 
 | Source event | Required transformation |
 | --- | --- |
-| Borrow a place | Resolve the parent and projected span. Check the creation access and freshness. Derive the child Ptr, initialize the monitor and pair the new payload with that child. |
+| Borrow a place | Resolve the parent and projected span. Check the creation access and freshness. Derive the child PtrInfo, initialize the monitor and pair the new payload with that child. |
 | Reborrow through m | Use m's current path as parent. Preserve the parent's future constraints. Give the reborrow its own identity and, for a mutable child, its own prophecy. |
 | Move or copy | Move the complete wrapper. For a copy, propagate the record unless the event requires a retag. Make any retag explicit. |
 | Change raw const qualification | Convert the ordinary payload, retain the record. Casting back to mutable never establishes permission to write. |
 | Select a branch | Select the complete wrapper under the same guard as the value. Only unpack a variant after proving its discriminant. |
 | Compare | Apply the source operation to the ordinary operands, preserving its existing value or pointer semantics. Exclude all ghost fields, including those nested in aggregates. |
 
-For a shared borrow of an ordinary field, let q be the parent's Ptr narrowed to that field, k the new name and v its shared payload. The [borrow operations](../../vstd/loans.rs#L278) give the following construction.
+For a shared borrow of an ordinary field, let q be the parent's PtrInfo narrowed to that field, k the new name and v its shared payload. The [borrow operations](../../vstd/loans.rs#L278) give the following construction.
 
 ```text
 assert borrow_ok(M, q, k, Frz)
@@ -661,22 +685,22 @@ N  = after_access(M, p, true)
 u' = update_current(u, v)
 m' = (u', p)
 
-current(u') = v       future(u') = future(u)       ptr(m') = p
+current(u') = v       future(u') = future(u)       RefInfo(m') = p
 ```
 
 The [guard and transition](../../vstd/loans.rs#L226) use the same incoming state. The first two equations about u' follow from the mutable update axioms. The last follows from rebuilding the product with its second field unchanged. Assignment to m itself must instead replace both fields.
 
 ### What exists in the fork
 
-[Local packing](../../vir/src/loan_check/physical/reference_value.rs#L30) runs [after instrumentation](../../vir/src/loan_check.rs#L1182). For eligible initialized bindings with a companion pointer in scope, it creates a spec tuple. It rewrites subsequent variable expressions **and places** to field zero for the payload and field one for the Ptr. The internal index named `TAG` selects the full record. [By-value transfer](../../vir/src/loan_check/physical/flow.rs#L174) also pairs selected leaves.
+[Local packing](../../vir/src/loan_check/physical/reference_value.rs#L30) runs [after instrumentation](../../vir/src/loan_check.rs#L1224). For eligible initialized bindings with a companion pointer in scope, it creates a spec tuple. It rewrites subsequent variable expressions **and places** to field zero for the payload and field one for the current `loans::Ptr`. The internal index named `TAG` selects the full record. [By-value transfer](../../vir/src/loan_check/physical/flow.rs#L174) also pairs selected leaves.
 
 ### What must become uniform
 
 1. **VIR.** Establish the representation at every producer, including parameters, constructors, call results and imported stores. Keep resource checks on the original Rust move paths. A synthetic product must never make a mutable reference copyable.
-2. **SST.** Preserve both projections through temporaries, branch joins, snapshots and [mutable resolution](../../vir/src/ast_to_sst.rs#L4364). Resolve the future of field zero. Preserve field one through resolution. Generate a guard before committing each monitor update.
+2. **SST.** Preserve both projections through temporaries, branch joins, snapshots and [mutable resolution](../../vir/src/ast_to_sst.rs#L4364). Resolve the ordinary value and nested evidence together. Preserve the outer PtrInfo. Generate a guard before committing each monitor update.
 3. **AIR.** Keep the [nested update path](../../vir/src/sst_to_air.rs#L2269) through the tuple field and `MutRefCurrent`. Rebuild enclosing fields on the way out. Check boxing, generic instantiation and equality at each boundary for accidental loss or exposure of provenance.
 
-Late packing alone cannot recover a lender discarded earlier. Require a checked producer for each consumed Ptr. Report missing coverage at the source operation.
+Late packing alone cannot recover a lender discarded earlier. Require a checked producer for each consumed PtrInfo. Report missing coverage at the source operation.
 
 ## From a Rust operation to a solver obligation
 
@@ -716,7 +740,7 @@ Each line is a possible lifetime. The cross marks destruction of storage. An arg
 
 ### What the fork already instruments
 
-Consider a local integer whose address is taken. On [supported local paths](../../vir/src/loan_check/physical.rs#L821), the compiler gives its storage a dynamic name A and constructs an owner Ptr. For four bytes, the root tag and allocation are both A. The span and extent are both [0, 4).
+Consider a local integer whose address is taken. On [supported local paths](../../vir/src/loan_check/physical.rs#L821), the compiler gives its storage a dynamic name A and constructs an owner PtrInfo. For four bytes, the root tag and allocation are both A. The span and extent are both [0, 4).
 
 ```text
 p = owner(M, A, 4)
@@ -805,7 +829,7 @@ Ancestry establishes where the result came from. Span equality rules out narrowi
 | Shared facts | Ordinary logic over values and supported observations `span`, `extent`, `same_alloc` and `disjoint`. |
 | Opaque tags | Use `tag` directly inside `below_tags`. The shorthand `below(child, parent)` checks ancestry. Raw watch bits cannot select a branch. |
 | Universal clauses | Combine `below`, `readable` and `writable` by conjunction, implication with a shared guard or a conditional on a shared fact. Selected body matches also work. |
-| Contexts | Checked assertions, loop invariants and selected monomorphic direct-return guarantees. General loan preconditions and public monitor transition relations remain open. |
+| Contexts | Checked assertions, loop invariants, selected return guarantees and shared scalar reader requirements. General loan preconditions and public monitor transition relations remain open. |
 
 For example, `flag ==> loans::readable(r)` is admitted when flag is an ordinary Boolean input. In a supported return guarantee, the provider proves it at exit. Its client may use that fact at the corresponding boundary. There is no general guarantee that the permission survives later operations.
 
@@ -831,9 +855,9 @@ Consider two permissions P and Q. This truth table is a test of the logical tran
 
 The [checker](../../vir/src/loan_check/surface.rs) rejects unsupported formulas, including hidden uses in Boolean bindings and helpers. The [negative tests](../../rust_verify_test/tests/loans/clauses.rs) check the reason and location. Any extension must justify both directions or provide separate rules for proving and using the formula.
 
-## What authors still need to express
+## From a checked reader to general effects
 
-**Proposed syntax.** Each caller must establish the permission required by this reader.
+This [reader](../../rust_verify_test/tests/loans/fixtures/clauses/reader.rs) is checked today. The caller proves readability after evaluating the argument and before the protected parameter retag.
 
 ```rust,ignore
 fn read(p: &u32) -> (v: u32)
@@ -842,7 +866,7 @@ fn read(p: &u32) -> (v: u32)
 { *p }
 ```
 
-Verus must still prove and publish the implicit read effect. A foreign read can change an active loan.
+The provider proves the ordinary shared entry already implies this requirement. A stale argument can fail earlier at its implicit reborrow. The proposals below extend the language to reusable definitions and explicit transitions.
 
 ### Reusable clauses
 
@@ -997,14 +1021,14 @@ The [three-crate experiment](../../rust_verify_test/tests/loans/cross_crate.rs) 
 | Stage | Established | Remaining work |
 | --- | --- | --- |
 | 1. Whole program | Lean reduction for the restricted event machine. Miri checks concrete schedules. | Prove correspondence between Rust operations and the events supplied to the model. |
-| 2. Modular direct calls | Separate provider and client checks, selected ghost pointer wrappers, return clauses and negative controls. | Explicit entry clauses, heap lifetime and store effects, broader layouts and replacement of specialized summaries. |
+| 2. Modular direct calls | Separate provider and client checks, selected reference wrappers, readable scalar inputs and return clauses. | General entry formulas, heap lifetime and store effects, broader layouts and replacement of specialized summaries. |
 | 3. Higher-order calls | Selected conversion, invocation and residual checks. | General callable contracts, refinement, inference and composition through arbitrary value flow. |
 
 **The current trust boundary matters.** Mode B uses `--check-loans --no-lifetime` for selected clients. Verified provider exports still require mode L with lifetime checking enabled. External bodies must honor their declared safety and contract obligations. Successful verification of an uninstrumented path cannot establish loan safety. Check coverage and the generated proof obligations for each relevant function.
 
-**Next experiment, Stage 2.3.** Give a named reader an explicit readable-input requirement. Define its entry snapshot relative to argument evaluation, retagging and protection. Verify the provider separately. In the importing client, distinguish a failed argument evaluation from a failed precondition. Exercise a live call, a missing premise, a discarded result and a forwarding wrapper. Remove the provider evidence and require a diagnostic. Preserve the negative control where a mutable reservation permits reading but cannot guarantee immediate writing.
+**Stage 2.3.** The [reader tests](../../rust_verify_test/tests/loans/clauses.rs) check a named shared scalar input, a separately verified forwarding wrapper, discarded results and missing provider evidence. An [independent proof](../../rust_verify_test/tests/loans/fixtures/clauses/reader_boundary.rs) checks the admission implication. Next, [Stage 2.4a](IMPLEMENTATION.md#reference-values-in-vir) makes PtrInfo available before instrumentation. Generalizing the entry language follows that migration.
 
-The reconciled Stage 2.2 run matched all **180 loan test groups**, including expected rejections and normally ignored controls. Four ordinary Verus compatibility targets passed 189 tests. The tests check behavior and selected generated obligations. A later proof should give the relevant VIR and SST fragments semantics in Lean and connect the compiler to the generic results.
+Stage 2.3 matched all **182 loan test groups**, including the 180 Stage 2.2 groups, both reader groups and normally ignored controls. Four ordinary Verus compatibility targets passed 189 tests. The tests check behavior and selected generated obligations. A later proof should give the relevant VIR and SST fragments semantics in Lean and connect the compiler to the generic results.
 
 ## Reproduce the evidence
 

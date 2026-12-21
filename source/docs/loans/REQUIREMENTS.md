@@ -69,13 +69,30 @@ decline the use. Never obtain a stronger origin from lifetime constraints.
 | 23. Callable contracts | Follow `call_requires` and `call_ensures` from the surface through one pointer, one capturing closure and one dynamic method. Check that preconditions, residuals and effects survive each applicable conversion. Passing the existing ordinary closure tests alone cannot establish this. |
 | 24. Regression and cost | Pin the worktree suite baseline and the main-tree reference for common runners separately. Keep shared failures visible. On functions with no coercions inspect work counters or equivalent control flow, new allocations/VCs, and generated code. Report comparable timings and noise separately. A parity run that discards timings only answers the verdict question. |
 | 25. Rejected alternatives | For each alternative, require a named program, the deciding criterion, original evidence and measured/inferred label. Preserve the two historical corrections below. |
-| 26. Reference representation | Trace all four pointer kinds from creation to consumption. Mutate through a reference and replace a stored reference with an equal-valued one. The former keeps the outer Ptr and prophecy. The latter changes the inner Ptr. Compare ordinary equality, raw casts, enum variants and nested aggregate updates. |
+| 26. Reference representation | Trace all four pointer kinds from creation to consumption. Mutate through a reference and replace a stored reference with an equal-valued one. The former keeps the outer PtrInfo and prophecy. The latter changes the inner PtrInfo. Compare ordinary equality, raw casts, enum variants and nested aggregate updates. |
 | 27. Public clause semantics | Prove both directions of the watch translation for each admitted connective. Try complementary local permissions, a negative assumption, a hidden helper and a saved shared guard. Check provider and client positions. |
 | 28. Monitor refinement | Exhibit admission, exit coverage for the actual shared result, and invariant preservation. Require reverse refinement for exactness. Test loss of correlation separately from excess shared outcomes under one watch. |
 | 29. Storage lifetime | Distinguish slot death from heap disposal. Check initialization, full owner range, allocation identity, authority, active protectors, double free and address reuse. Require independent ownership checks for empty ranges. |
 | 30. Framing and loops | Challenge the summary with an unrelated byte, a write followed by restoration, a private reborrow and a saved path changed on a backedge. Establish initialization, preservation and every exit. Check a second iteration with fresh names. |
 | 31. Language generality | Express identity, projection, forwarding, guarded choice, optional results and discarded effects using the same primitives. Change argument order and nesting. A new signature-specific compiler case counts as partial coverage. |
 | 32. Provider evidence | Verify the same imported requirement at two distinct actuals. Remove metadata, fail the provider, run selection only and substitute incompatible layout or stale evidence. None may grant the missing fact. |
+
+## Reference representation gate
+
+Apply requirement 26 to [Stage 2.4a](IMPLEMENTATION.md#reference-values-in-vir)
+before expanding the contract language. Request a typed VIR dump immediately
+before monitor instrumentation, the corresponding SST, and the final AIR.
+A packed temporary after instrumentation alone cannot demonstrate the change.
+
+| Test | Evidence required |
+| --- | --- |
+| Same type and equal value, different lenders | Source type IDs and ordinary equality match mainline. Write through one owner. Only the corresponding loan is disabled. |
+| Four reference kinds | Find the producer and `RefInfo` operand without looking up a local's shadow name. Check a temporary and a cross-crate result as well as locals. |
+| Nested mutable field replacement | Check both currents, both futures and outer identity. Swap an equal-valued reference, then remove the payload. Prove the updated evidence reaches the owner on resolution. |
+| Raw pointer and wide metadata | Preserve existing executable and spec comparisons, const casts and slice counts. Query metadata without reading the target. A cast alone supplies no authority. |
+| Two different watches on one run | Retain common branches, allocation, tag, extent, count and result. Permit different ancestry bits. Try to branch on the private evidence and require rejection. |
+| Generic and opaque values | Pass a nested reference through a generic identity. Remove transfer evidence from an opaque dependency and block the dependent access. |
+| Erasure and coverage | Compare ordinary results, stores and feasible paths under admitted inputs. Confirm no runtime fields or operations were added. Record unsupported cases separately. |
 
 ## First audit for Stage 2.3
 
