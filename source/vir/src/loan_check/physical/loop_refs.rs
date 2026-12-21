@@ -88,12 +88,17 @@ fn returned_origin(mut e: &Expr, info: &ResolutionInfo, model: &Model) -> Option
                 e = inner;
             }
             ExprX::Call { target, args, body: None, post_args: None } => {
-                let effect = model.effects.get(super::super::retained::resolved_callee(target)?)?;
+                let effects = model.call_effects(super::super::retained::resolved_callee(target)?).ok()?;
+                let effect = *effects.first()?;
+                // Reuse a common footprint only if every possible provider
+                // established it independently.
+                if effects.iter().any(|e| e.parameter != effect.parameter
+                    || e.width != effect.width || e.access != effect.access) { return None; }
                 let returned_field = match effect.access {
                     ScalarLoanAccess::SharedReturnField { offset, field_width, .. } |
                     ScalarLoanAccess::MutableReturnField { offset, field_width, .. } => Some((offset, field_width)),
                     ScalarLoanAccess::SharedReturnCopy | ScalarLoanAccess::MutableReturnArgument |
-                    ScalarLoanAccess::GenericArgumentReturn { .. } => None,
+                    ScalarLoanAccess::GenericArgumentReturn { .. } | ScalarLoanAccess::SharedProjection { .. } => None,
                     _ => return None,
                 };
                 let base = direct_origin(args.get(effect.parameter)?, info)?;
@@ -313,4 +318,94 @@ impl LoopReferences {
             _ => {}
         }
     }
+}
+
+/// Recover a conditional reference operand from a copy-returning call.
+/// This is used to *propose* an induction clause. Its truth is checked at
+/// entry and on each backedge, including the actual tag produced by a call.
+fn choice<'a>(mut e: &'a Expr, info: &ResolutionInfo, model: &Model)
+    -> Option<(&'a Expr, Place, Place)> {
+    fn peel<'a>(mut e: &'a Expr, info: &ResolutionInfo) -> &'a Expr {
+        loop {
+            match &e.x {
+                ExprX::EvalAndResolve(v, _) => e = v,
+                ExprX::Block(stmts, Some(v)) if stmts.is_empty() => e = v,
+                ExprX::ReadPlace(p, k)
+                    if matches!(info.read_kind_finals.get(&k.id), Some(ReadKind::ImmutBor))
+                        && let PlaceX::DerefValue(ValueDeref::Shared, _, b) = &p.x
+                        && let PlaceX::Temporary(v) = &b.x => e = v,
+                _ => return e,
+            }
+        }
+    }
+    loop {
+        match &peel(e,info).x {
+            ExprX::Call { target, args, post_args: None, body: None } => {
+                let fun = super::super::retained::resolved_callee(target)?;
+                let effects = model.call_effects(fun).ok()?;
+                let index = effects.first()?.parameter;
+                if !effects.iter().all(|effect| effect.parameter == index &&
+                    matches!(effect.access, ScalarLoanAccess::SharedReturnCopy
+                        | ScalarLoanAccess::GenericArgumentReturn { mutable: false, .. }
+                        | ScalarLoanAccess::SharedProjection { .. })) { return None; }
+                e = args.get(index)?;
+            }
+            ExprX::If(test, yes, Some(no)) => {
+                let yes = direct_origin(peel(yes,info), info)?;
+                let no = direct_origin(peel(no,info), info)?;
+                return Some((test, yes, no));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// For an assignment selected by a counted loop's index, remember the
+/// choice at the last completed iteration. A zero-iteration path retains
+/// the incoming tag. An imprecise prediction cannot become an assumption.
+pub(super) fn last_choice(
+    frame: &mut Frame, e: &Expr, prefix: &mut Vec<Stmt>, predicates: &mut Vec<Expr>,
+) -> Option<VarIdent> {
+    let ExprX::Loop { body, is_for_loop: false, .. } = &e.x else { return None };
+    frame.loop_frame.as_ref()?;
+    let ExprX::Block(stmts, None) = &body.x else { return None };
+    let mut assignments = stmts.iter().enumerate().filter_map(|(n, st)| {
+        let StmtX::Expr(e) = &st.x else { return None };
+        let ExprX::Assign { place, rhs, op: None, .. } = &e.x else { return None };
+        let PlaceX::Local(id) = &place.x else { return None };
+        let (test, yes, no) = choice(rhs, frame.info, frame.model)?;
+        Some((n, id, test, yes, no))
+    });
+    let (at, slot, test, yes, no) = assignments.next()?;
+    if assignments.next().is_some() || !frame.initialized_refs.contains(slot) { return None; }
+    let guard = parameter_loop::guard(frame, test)?;
+    let ExprX::Binary(op, lhs, rhs) = &guard.x else { return None };
+    let ExprX::Var(index) = &lhs.x else { return None };
+    if !matches!(&rhs.x, ExprX::Const(_)) &&
+        !matches!(&rhs.x, ExprX::Var(id) if frame.immutable_scalars.contains(id)) { return None; }
+    let step = stmts[at+1..].iter().find_map(|st| {
+        let StmtX::Expr(e) = &st.x else { return None };
+        let ExprX::Assign { place, rhs, op: Some(BinaryOp::Arith(ArithOp::Add(_))), .. } = &e.x
+            else { return None };
+        if !matches!(&place.x, PlaceX::Local(id) if id == index) { return None; }
+        matches!(&rhs.x, ExprX::Const(Constant::Int(_))).then(|| rhs.clone())
+    })?;
+    let s = &e.span;
+    let initial = frame.place_tag(frame.readable_origins.get(slot)?)??;
+    let first = frame.place_tag(&yes)??;
+    let second = frame.place_tag(&no)??;
+    let current = frame.tag(s, slot)?;
+    let entry_id = frame.temp("loan_index_on_entry%");
+    let entry = var(s, &entry_id, &lhs.typ);
+    prefix.push(bind(s, entry_id, lhs.clone(), Mode::Spec));
+    predicates.push(crate::ast_util::mk_ineq(s, &entry, lhs, InequalityOp::Le));
+    let previous = SpannedTyped::new(s, &crate::ast_util::int_typ(),
+        ExprX::Binary(BinaryOp::Arith(ArithOp::Sub(OverflowBehavior::Allow)), lhs.clone(), step));
+    let selected = guard.new_x(ExprX::Binary(*op, previous, rhs.clone()));
+    let last = first.new_x(ExprX::If(selected, first.clone(), Some(second)));
+    let source = initial.new_x(ExprX::If(mk_eq(s,lhs,&entry), initial.clone(), Some(last)));
+    predicates.push(frame.model.call(s, "local_loop_reference", vec![
+        frame.state(s), source, current, mk_bool(s, false),
+    ]));
+    Some(slot.clone())
 }

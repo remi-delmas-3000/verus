@@ -377,6 +377,8 @@ pub struct Verifier {
 pub struct FuncDetails {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub physical_loans: Option<vir::loan_check::PhysicalCoverage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub loan_sites: Vec<vir::loan_check::LoanSite>,
     pub obligation_proof_notes: HashSet<String>,
     pub failed_proof_notes: HashSet<String>,
 }
@@ -385,6 +387,7 @@ impl Default for FuncDetails {
     fn default() -> Self {
         Self {
             physical_loans: None,
+            loan_sites: vec![],
             obligation_proof_notes: Default::default(),
             failed_proof_notes: Default::default(),
         }
@@ -395,6 +398,7 @@ impl FuncDetails {
     fn absorb(&mut self, other: Self) {
         if other.physical_loans.is_some() {
             self.physical_loans = other.physical_loans;
+            self.loan_sites = other.loan_sites;
         }
         self.obligation_proof_notes.extend(other.obligation_proof_notes);
         self.failed_proof_notes.extend(other.failed_proof_notes);
@@ -2713,8 +2717,14 @@ impl Verifier {
                 continue;
             };
             if let Some(sig) = &mut Arc::make_mut(&mut Arc::make_mut(f).x.attrs).loan_signature {
-                if let Some(effect) = status.scalar_effect() {
+                if let vir::loan_check::PhysicalCoverage::PointerFlowInstrumented { flow } = status {
+                    Arc::make_mut(sig).pointer_flow = Some(flow.clone());
+                    updated = true;
+                } else if let Some(effect) = status.scalar_effect() {
                     Arc::make_mut(sig).scalar_loan_effect = Some(effect);
+                    updated = true;
+                } else if matches!(status, vir::loan_check::PhysicalCoverage::ScalarIdentity) {
+                    Arc::make_mut(sig).monitor_preservation = vir::ast::LoanMonitorPreservation::ScalarIdentity;
                     updated = true;
                 } else if matches!(status, vir::loan_check::PhysicalCoverage::ValueCalleePreservesMonitor) {
                     Arc::make_mut(sig).monitor_preservation = vir::ast::LoanMonitorPreservation::Checked;
@@ -2829,7 +2839,7 @@ impl Verifier {
             return Err((vec![err], vec![], None));
         }
 
-        let ctxtx = ContextX::new(
+        let mut ctxtx = ContextX::new(
             self.args.clone(),
             tcx,
             spans.clone(),
@@ -2838,6 +2848,7 @@ impl Verifier {
             self.crate_id.clone().expect("crate_id"),
         );
 
+        ctxtx.loan_imports.clone_from(&other_vir_crates);
         let ctxt_diagnostics = ctxtx.diagnostics.clone();
         let map_err_diagnostics =
             |err: VirErr| (vec![err], ctxt_diagnostics.borrow_mut().drain(..).collect(), None);

@@ -24,6 +24,17 @@ fn write_through() -> (v: u32)
     cell.read(Tracked(perm.borrow()))
 }
 
+// A non-erased lender needs both the physical permission and the
+// prophecy linking the returned reference to the final value of local.
+fn use_locally() -> (v: u32)
+    ensures v == 3,
+{
+    let mut local = 1u32;
+    let r = expand_mut(&mut local);
+    *r = 3;
+    local
+}
+
 } // verus!
 
 fn main() { println!("write_through returned {}", write_through()); }

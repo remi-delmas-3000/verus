@@ -13,5 +13,6 @@ mod composed;
 mod cross_crate;
 mod dropped_bounds;
 mod gallery;
+mod interactions;
 mod known_gaps;
 mod rules;

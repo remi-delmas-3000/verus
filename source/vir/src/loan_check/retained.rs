@@ -107,7 +107,7 @@ fn global_vec_element(typ: &Typ) -> Option<&Typ> {
     (is_std_type(vec, CrateId::Alloc, "vec", "Vec") && is_std_type(global, CrateId::Alloc, "alloc", "Global")).then_some(elem)
 }
 
-fn is_std_type(path: &Path, krate: CrateId, module: &str, name: &str) -> bool {
+pub(super) fn is_std_type(path: &Path, krate: CrateId, module: &str, name: &str) -> bool {
     path.krate == krate && matches!(path.segments.as_slice(),
         [Segment::T(m, 0), Segment::T(n, 0)] if m.as_str() == module && n.as_str() == name)
 }

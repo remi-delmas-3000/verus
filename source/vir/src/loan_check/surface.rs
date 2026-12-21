@@ -25,6 +25,7 @@ fn is_pointwise_clause(f: &Fun) -> bool {
 }
 
 pub(super) fn is_observation(e: &Expr) -> bool {
+    if callable::observation(e) { return true; }
     match &e.x {
         ExprX::Call { target: CallTarget::Fun(_, f, ..), .. } | ExprX::ExecFnByName(f) => {
             f == &*SPAN || f == &*EXTENT || f == &*ELEMS || f == &*DISJOINT || is_pointwise_clause(f)
@@ -34,6 +35,9 @@ pub(super) fn is_observation(e: &Expr) -> bool {
 }
 
 fn reject(e: &Expr, why: &str) -> Result<(), VirErr> {
+    if callable::observation(e) {
+        return Err(error(&e.span, "callback loan clauses require --check-loans and a direct requires or ensures clause on an executable function"));
+    }
     if is_observation(e) {
         return Err(error(&e.span, why));
     }
@@ -88,7 +92,7 @@ pub(super) fn reject_residual(body: &Expr) -> Result<(), VirErr> {
 
 /// Validate signatures before exporting them. A span in a public contract
 /// will need an explicit ghost argument across the declaration boundary.
-pub fn check_context(f: &Function, enabled: bool) -> Result<(), VirErr> {
+pub fn check_context(f: &mut Function, enabled: bool) -> Result<(), VirErr> {
     if !enabled || f.x.mode != Mode::Exec {
         let message = if enabled {
             "loan span observation currently needs the monitor of an executable function"
@@ -97,6 +101,7 @@ pub fn check_context(f: &Function, enabled: bool) -> Result<(), VirErr> {
         };
         return function_visitor_check(f, &mut |e| reject(e, message));
     }
+    callable::extract(f)?;
     if let Some(body) = &f.x.body
         && has_observation(body)
     {

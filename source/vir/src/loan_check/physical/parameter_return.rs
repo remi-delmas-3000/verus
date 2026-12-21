@@ -55,6 +55,7 @@ pub(super) fn contract(model: &Model, s: &Span, path: &LoanParameterReturn, ente
 
 pub(super) enum Body {
     Block(Expr, Box<Body>),
+    Prefix(Expr, Box<Body>),
     If(Expr, Box<Body>, Box<Body>),
     Return { value: Expr, binding: VarIdent, steps: Vec<Span> },
 }
@@ -65,7 +66,38 @@ fn resolution(e: &Expr) -> bool {
             if matches!(&operand.x, ExprX::ReadPlace(p, _) if matches!(p.x, PlaceX::Local(_)))))
 }
 
-pub(super) fn plan(f: &Function, e: &Expr, info: &ResolutionInfo, inputs: &[(usize, usize)],
+/// A scalar prefix can access any protected argument before returning a
+/// reference. Infer exactly those accesses. The executable prefix is also
+/// instrumented independently and must prove the resulting trace on exit.
+pub(super) fn plan_with_accesses(
+    f: &Function, body: &Expr, info: &ResolutionInfo, inputs: &[(usize, usize)], model: &Model,
+) -> Option<(Body, LoanParameterReturn, Vec<LoanParameterAccess>)> {
+    if let Some((plan, path)) = plan(f, body, info, inputs, &[]) {
+        return Some((plan, path, vec![]));
+    }
+    let ExprX::Block(stmts, Some(tail)) = &body.x else { return None };
+    let suffix = if body.span.id == tail.span.id { &[][..] } else { shared_return::elided(body, info)? };
+    let (tail, path) = plan(f, tail, info, inputs, suffix)?;
+    let prefix = mk_block(&body.span, stmts.as_ref().clone(), None);
+    // The trace uses entry values for branches. An early return or a
+    // reassignment of a return guard would need a different return trace.
+    let mut supported = true;
+    expr_visitor_walk(&prefix, &mut |e| {
+        match &e.x {
+            ExprX::Return(_) => supported = false,
+            ExprX::Assign { place, .. } if let PlaceX::Local(v) = &place.x
+                && f.x.params.iter().enumerate().any(|(i, p)| &p.x.name == v && uses_guard(&path, i))
+                => supported = false,
+            _ => {}
+        }
+        VisitorControlFlow::Recurse
+    });
+    if !supported { return None; }
+    let actions = shared_group::actions(f, &prefix, info, model, inputs)?;
+    Some((Body::Prefix(prefix, Box::new(tail)), path, actions))
+}
+
+fn plan(f: &Function, e: &Expr, info: &ResolutionInfo, inputs: &[(usize, usize)],
                    after: &[Span]) -> Option<(Body, LoanParameterReturn)> {
     let adjustments = shared_return::elided(e, info)?;
     let suffix = || adjustments.iter().chain(after).cloned().collect::<Vec<_>>();
@@ -109,6 +141,14 @@ pub(super) fn plan(f: &Function, e: &Expr, info: &ResolutionInfo, inputs: &[(usi
 
 pub(super) fn finish(frame: &mut Frame, body: Body) -> Option<Expr> {
     match body {
+        Body::Prefix(prefix, tail) => {
+            // The enclosing block's elided reborrows already belong to
+            // the return path, never to these unit-valued statements.
+            let ExprX::Block(stmts, None) = &prefix.x else { return None };
+            let checked = frame.block(&prefix, stmts, &None)?;
+            let ExprX::Block(stmts, None) = &checked.x else { return None };
+            Some(mk_block(&prefix.span, stmts.as_ref().clone(), Some(finish(frame, *tail)?)))
+        }
         Body::Block(original, tail) => {
             let ExprX::Block(stmts, _) = &original.x else { unreachable!() };
             Some(original.new_x(ExprX::Block(stmts.clone(), Some(finish(frame, *tail)?))))
@@ -128,7 +168,7 @@ pub(super) fn finish(frame: &mut Frame, body: Body) -> Option<Expr> {
             let mut out = vec![];
             for (span, name) in steps.iter().zip(names) {
                 let dest = frame.temp("loan_return_operand%");
-                frame.retag_named(span, tag, &dest, name, true, &mut out);
+                frame.retag_named(span, tag, &dest, name, matches!(&*value.typ, TypX::MutRef(_)), &mut out);
                 tag = frame.tag(span, &dest)?;
             }
             let id = frame.temp("loan_scope_value%");

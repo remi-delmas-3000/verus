@@ -124,6 +124,15 @@ pub(super) fn actions(
     Some(actions)
 }
 
+pub(super) fn valid_actions(f: &Function, mutable: &[bool], actions: &[LoanParameterAccess]) -> bool {
+    actions.iter().all(|a| {
+        mutable.get(a.input).is_some_and(|m| !a.write || *m)
+            && a.when.iter().all(|(i, _)| {
+                f.x.params.get(*i).is_some_and(|p| matches!(&*p.x.typ, TypX::Bool))
+            })
+    })
+}
+
 struct Binding {
     parent: Expr,
     name: Expr,
@@ -212,6 +221,7 @@ pub(super) struct Input {
     pub(super) return_names: Vec<Expr>,
     args: Vec<(VarIdent, Expr)>,
     post: Expr,
+    pub(super) private: Option<(Expr, Expr)>,
 }
 
 impl Input {
@@ -235,7 +245,11 @@ impl Input {
         out.push(
             frame.check(
                 s,
-                mk_eq(s, &frame.state(s), &self.post),
+                match &self.private {
+                    Some((entry, key)) => frame.model.call(s, "shared_frame_closed",
+                        vec![entry.clone(), frame.state(s), key.clone()]),
+                    None => mk_eq(s, &frame.state(s), &self.post),
+                },
                 "loan check: the callee must establish the reference arguments' monitor postcondition"
                     .into(),
             ),
@@ -251,6 +265,8 @@ pub(super) fn enter(
     mutable: &[bool],
     actions: &[LoanParameterAccess],
     path: Option<&LoanParameterReturn>,
+    private_frame: bool,
+    promoted: bool,
 ) -> Vec<Stmt> {
     let s = &f.span;
     let model = frame.model;
@@ -266,13 +282,18 @@ pub(super) fn enter(
         var(s, &id, ty)
     };
     let entry = arbitrary("loan_incoming%", &model.operations["initial_state"].1);
+    let key = private_frame.then(|| arbitrary("loan_frame_key%", &crate::ast_util::int_typ()));
     let bindings: Vec<_> = inputs
         .iter()
         .zip(mutable)
-        .map(|((_, width), mutable)| Binding {
+        .enumerate()
+        .map(|(site, ((_, width), mutable))| Binding {
             mutable: *mutable,
             parent: arbitrary("loan_parent%", &model.operations["owner"].1),
-            name: arbitrary("loan_protector%", &model.operations["ln"].1),
+            name: match &key {
+                Some(key) => model.call(s, "ln", vec![integer(s, site), key.clone(), integer(s, 1)]),
+                None => arbitrary("loan_protector%", &model.operations["ln"].1),
+            },
             width: *width,
         })
         .collect();
@@ -287,9 +308,28 @@ pub(super) fn enter(
                       path.map(|p| (p, return_names.as_slice())));
     let id = frame.temp("loan_admitted%");
     let admitted = var(s, &id, &bool_typ());
-    out.push(bind(s, id, allowed(model, s, trace.history.clone(), &bindings, &return_names), Mode::Spec));
-    out.push(bind(s, frame.monitor.clone(), entry, Mode::Spec));
+    let mut pre = allowed(model, s, trace.history.clone(), &bindings, &return_names);
+    if let Some(key) = &key {
+        // The private group admits *all* live, readable arguments. In
+        // particular it must prove its own exit checks under that premise.
+        debug_assert!(actions.is_empty() && path.is_none() && !mutable.iter().any(|m| *m));
+        frame.next_site = frame.next_site.max(bindings.len());
+        pre = mk_bool(s, true);
+        for b in &bindings {
+            let fresh = model.call(s, "shared_frame_entry", vec![
+                entry.clone(), b.parent.clone(), key.clone(), integer(s, b.width),
+            ]);
+            pre = pre.new_x(ExprX::Logical(LogicalOp::And, pre.clone(), fresh));
+        }
+    }
+    if promoted {
+        let world = model.call(s, "promoted_world", vec![entry.clone()]);
+        pre = pre.new_x(ExprX::Logical(LogicalOp::And, pre.clone(), world));
+    }
+    out.push(bind(s, id, pre, Mode::Spec));
+    out.push(bind(s, frame.monitor.clone(), entry.clone(), Mode::Spec));
     frame.shared_group = Some(Input {
+        private: key.map(|k| (entry, k)),
         admitted,
         post: model.call(s, "shared_group_state", vec![trace.history]),
         returned: trace.returned,
@@ -311,6 +351,14 @@ pub(super) fn enter(
             Mode::Spec,
         ));
         frame.tags.insert(p.x.name.clone());
+        if private_frame {
+            let mut args = vec![m, b.parent, b.name];
+            let ok = model.call(s, "read_borrow_ok", args.clone());
+            args.extend([mk_bool(s, true), mk_bool(s, false)]);
+            out.extend(frame.transition(s, ok, model.call(s, "checked_shared_step", args),
+                "protected shared borrow"));
+            continue;
+        }
         let perm = model.call(
             s,
             "init_perm",

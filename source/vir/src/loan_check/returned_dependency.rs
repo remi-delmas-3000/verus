@@ -309,6 +309,13 @@ impl Forward<'_> {
 
     fn effect(&mut self, e: &Expr) -> Option<()> {
         match &e.x {
+            // Resolution inference inserts this spec observation when the
+            // local slot is initialized. It does not consume the lender.
+            ExprX::AssertAssume { is_assume: true, expr, .. }
+                if matches!(&expr.x, ExprX::UnaryOpr(UnaryOpr::HasResolved(_), operand)
+                    if matches!(&operand.x, ExprX::ReadPlace(p, k)
+                        if matches!(p.x, PlaceX::Local(_)) && matches!(k.preliminary_kind, ReadKind::Spec)))
+                => Some(()),
             ExprX::AssertAssumeUserDefinedTypeInvariant { .. } => Some(()),
             ExprX::Ghost { alloc_wrapper: false, expr, .. } => self.effect(expr),
             ExprX::Block(stmts, tail) => {

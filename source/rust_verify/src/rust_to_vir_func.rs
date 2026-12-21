@@ -2264,6 +2264,12 @@ pub(crate) fn check_item_fn<'tcx>(
     if matches!(sig.sig, FnOrConstSigEnum::Fn(_)) {
         let signature_id = external_id.unwrap_or(id);
         let mut summary = crate::loan_signature::record(ctxt.tcx, signature_id);
+        if ctxt.cmd_line_args.check_loans && mode == Mode::Exec && !vattrs.external_body
+            && matches!(&*ret.x.typ, vir::ast::TypX::Decorate(vir::ast::TypDecoration::Ref, ..)) {
+            let hash = ctxt.tcx.def_path_hash(id);
+            Arc::make_mut(&mut fattrs).loan_static_id =
+                Some((hash.stable_crate_id().as_u64(), hash.local_hash().as_u64()));
+        }
         if vattrs.trusted_loan_preserves_monitor {
             summary.monitor_preservation = vir::ast::LoanMonitorPreservation::TrustedExternal;
         }

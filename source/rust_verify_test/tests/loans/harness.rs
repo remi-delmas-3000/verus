@@ -8,7 +8,8 @@
 //! test and prints the observed outcome in the same builder syntax.
 //!
 //! Setting `LOANS_RECORD=<dir>` writes the observed outcome of every case to `<dir>/<case>.json`
-//! and skips the comparison. It exists to regenerate expectations after a deliberate change.
+//! and skips the comparison. For regression evidence use `LOANS_REPORT=<dir>`,
+//! which writes a report and still checks every expectation.
 
 use crate::common::{Diagnostic, parse_diags, target_profile_dir, verus_target_profile_dir};
 use std::path::{Path, PathBuf};
@@ -70,6 +71,8 @@ pub struct Outcome {
     /// vstd; the path is relative to the crate when the function is local.
     pub coverage: Vec<(String, String)>,
     pub sst: Vec<SstSummary>,
+    pub sites: Vec<(String, serde_json::Value)>,
+    pub flows: Vec<(String, serde_json::Value)>,
     pub seconds: f64,
 }
 
@@ -81,7 +84,19 @@ pub struct Expect {
     errors: Option<Vec<(&'static str, &'static str, &'static str)>>,
     coverage: Option<Vec<(&'static str, &'static str)>>,
     coverage_not: Vec<(&'static str, &'static str)>,
+    calls: Vec<CallExpectation>,
+    callback_results: Vec<(&'static str, &'static str, &'static str)>,
+    flows: Vec<(&'static str, Vec<(&'static str, u64)>)>,
     sst: Vec<(&'static str, Vec<&'static str>, Vec<&'static str>)>,
+}
+
+#[derive(Clone, Debug)]
+struct CallExpectation {
+    function: &'static str,
+    rule: &'static str,
+    origin: u64,
+    // Each expected pair is an input projection and a binder slot.
+    bounds: Vec<(u64, u64)>,
 }
 
 /// One run of `rust_verify` inside a case.
@@ -185,6 +200,26 @@ impl Step {
         self
     }
 
+    /// Distinguish a verified getter from a declared external promise.
+    pub fn callback_result(mut self, caller: &'static str, provider: &'static str, rule: &'static str) -> Self {
+        self.expect.callback_results.push((caller, provider, rule));
+        self
+    }
+
+    /// Require exactly one invocation, with a complete residual map and
+    /// at least one emitted proof obligation at that site.
+    pub fn call(mut self, function: &'static str, rule: &'static str, origin: u64, bounds: &[(u64, u64)]) -> Self {
+        self.expect.calls.push(CallExpectation { function, rule, origin, bounds: bounds.to_vec() });
+        self
+    }
+
+    /// Require a flat tuple transfer, with every result connected to
+    /// the specified input and the expected Rust kind at both endpoints.
+    pub fn transfer(mut self, function: &'static str, outputs: &[(&'static str, u64)]) -> Self {
+        self.expect.flows.push((function, outputs.to_vec()));
+        self
+    }
+
     /// The SST of `function` carries exactly these loan-check assertion messages, in order,
     /// and uses exactly this set of monitor operations.
     pub fn sst(
@@ -235,6 +270,8 @@ impl Case {
             std::fs::write(dir.join(name), contents).expect("failed to write test file");
         }
         let record_dir = std::env::var_os("LOANS_RECORD").map(PathBuf::from);
+        let report_dir = std::env::var_os("LOANS_REPORT").map(PathBuf::from);
+        assert!(record_dir.is_none() || report_dir.is_none(), "LOANS_REPORT cannot disable comparison");
         let mut outcomes = Vec::new();
         let mut mismatches = Vec::new();
         for (index, step) in self.steps.iter().enumerate() {
@@ -253,10 +290,13 @@ impl Case {
             }
             outcomes.push(outcome);
         }
-        if let Some(record_dir) = record_dir {
+        let recording = record_dir.is_some();
+        if let Some(record_dir) = record_dir.or(report_dir) {
             std::fs::create_dir_all(&record_dir).unwrap();
             let json = serde_json::json!({
                 "case": self.name,
+                "compared": !recording,
+                "matched": !recording && mismatches.is_empty(),
                 "steps": outcomes.iter().zip(&self.steps).map(|(o, s)| outcome_json(s, o))
                     .collect::<Vec<_>>(),
             });
@@ -265,7 +305,7 @@ impl Case {
                 serde_json::to_string_pretty(&json).unwrap(),
             )
             .unwrap();
-            return;
+            if recording { return; }
         }
         if !mismatches.is_empty() {
             panic!(
@@ -384,17 +424,26 @@ fn run_step(dir: &Path, index: usize, step: &Step) -> Outcome {
         Some((r.get("verified")?.as_u64()?, r.get("errors")?.as_u64()?))
     });
     let mut coverage = Vec::new();
+    let mut sites = Vec::new();
+    let mut flows = Vec::new();
     if let Some(details) = json.as_ref().and_then(|j| j.get("func-details")?.as_object()) {
         let prefix = format!("{crate_name}::");
         for (path, detail) in details {
             if path.starts_with("vstd::") {
                 continue;
             }
+            if let Some(list) = detail.get("loan_sites").and_then(|v| v.as_array()) {
+                let name = path.strip_prefix(&prefix).unwrap_or(path);
+                sites.extend(list.iter().map(|v| (name.to_owned(), v.clone())));
+            }
             if let Some(status) =
                 detail.get("physical_loans").and_then(|p| p.get("status")).and_then(|s| s.as_str())
             {
                 let path = path.strip_prefix(&prefix).unwrap_or(path);
                 coverage.push((path.to_string(), status.to_string()));
+                if let Some(flow) = detail["physical_loans"].get("flow") {
+                    flows.push((path.to_string(), flow.clone()));
+                }
             }
         }
     }
@@ -414,6 +463,8 @@ fn run_step(dir: &Path, index: usize, step: &Step) -> Outcome {
         counts,
         errors: errors.iter().map(error_site).collect(),
         coverage,
+        sites,
+        flows,
         sst,
         seconds,
     }
@@ -455,7 +506,7 @@ fn sst_summary(sst: &str, crate_name: &str, function: &str) -> Option<SstSummary
         &sst[start..start + head.len() + rest.find("(FunctionSst :name").unwrap_or(rest.len())];
     let note_re = regex::Regex::new(r#"Message :level Error :note "(loan check: [^"]+)""#).unwrap();
     let op_re = regex::Regex::new(
-        r"vstd::t%loans::((?:shared_callback|shared_return|shared_static|shared_frame)_\w+|access_ok)",
+        r"vstd::t%loans::(?:t%transfer::)?((?:transfer|shared_callback|shared_return|shared_static|shared_frame|projection|callback_operand|group)_\w+|checked_callback|check_callback_operand|checked_copy_exit|checked_read_borrow|checked_read_end|checked_frozen_read|scalar_frame_post|access_ok)",
     )
     .unwrap();
     let notes = note_re.captures_iter(body).map(|c| c[1].to_string()).collect();
@@ -511,6 +562,68 @@ fn compare(expect: &Expect, outcome: &Outcome) -> Vec<String> {
             problems.push(format!("{function} still reports {status}"));
         }
     }
+    for (function, expected) in &expect.flows {
+        let Some((_, v)) = outcome.flows.iter().find(|(f, _)| f == function) else {
+            problems.push(format!("missing pointer transfer for {function}"));
+            continue;
+        };
+        if v["results"].as_array().map(Vec::len) != Some(expected.len())
+            || v["sources"].as_array().map(Vec::len) != Some(expected.len())
+            || !v["sites"].as_u64().is_some_and(|n| n > 0) {
+            problems.push(format!("incomplete transfer in {function}: {v}"));
+        }
+        for (i, &(kind, src)) in expected.iter().enumerate() {
+            let input = &v["inputs"][src as usize];
+            let result = &v["results"][i];
+            if v["sources"][i] != src || result["kind"] != kind || input["kind"] != kind
+                || input["path"] != serde_json::json!([{"Input": src}])
+                || result["path"] != serde_json::json!(["Output", {"Field": i}])
+                || input["width"] != result["width"] {
+                problems.push(format!("wrong origin or type for {function} result {i}: {v}"));
+            }
+        }
+    }
+    for &(caller, provider, rule) in &expect.callback_results {
+        let sites = outcome.sites.iter().filter_map(|(f, site)| {
+            (f == caller && site["kind"] == "callback_result").then_some(site)
+        }).collect::<Vec<_>>();
+        if !matches!(sites.as_slice(), [site] if site["rule"] == rule &&
+            site["providers"] == serde_json::json!([provider]) && site["span"].is_string()) {
+            problems.push(format!("expected {rule} from {provider} in {caller}, observed {sites:?}"));
+        }
+    }
+    for x in &expect.calls {
+        let calls: Vec<_> = outcome.sites.iter().filter_map(|(f, v)| {
+            (f == x.function && matches!(v["kind"].as_str(), Some("call" | "direct_call"))).then_some(v)
+        }).collect();
+        let [site] = calls.as_slice() else {
+            problems.push(format!("expected one invocation in {}, got {calls:?}", x.function));
+            continue;
+        };
+        let mut bounds = site["residuals"].as_array().and_then(|items| {
+            items.iter().map(|r| {
+                let input = &r["longer"];
+                let index = input["path"][0]["Input"].as_u64()?;
+                let slot = input["region"]["Bound"].as_array()?;
+                (input["variance"] == "Contravariant" && input["binder_depth"] == 0 && slot.first()? == 0
+                    && r["shorter"]["path"][0] == "Output" && r["shorter"]["variance"] == "Covariant")
+                    .then_some((index, slot.get(1)?.as_u64()?))
+            }).collect::<Option<Vec<_>>>()
+        });
+        if let Some(b) = &mut bounds { b.sort(); }
+        let mut expected = x.bounds.clone();
+        expected.sort();
+        if site["rule"] != x.rule || site["origin"] != x.origin
+            || bounds.as_ref() != Some(&expected)
+            || !site["obligations"].as_array().is_some_and(|ops| !ops.is_empty())
+            || site["kind"] == "call" && !site["coercions"].as_array().is_some_and(|from| {
+                !from.is_empty() && from.iter().all(|id| outcome.sites.iter().any(|(f, c)|
+                    f == x.function && c["kind"] == "coercion" && c["id"] == *id))
+            })
+            || site["kind"] == "direct_call" && !site["causes"].as_array().is_some_and(|at| !at.is_empty()) {
+            problems.push(format!("expected {x:?}, observed {site}"));
+        }
+    }
     for (function, notes, operations) in &expect.sst {
         match outcome.sst.iter().find(|s| s.function == *function) {
             None => problems.push(format!("no SST found for {function}")),
@@ -558,6 +671,10 @@ fn outcome_json(step: &Step, o: &Outcome) -> serde_json::Value {
     serde_json::json!({
         "mode": format!("{:?}", step.mode),
         "file": step.file,
+        "args": step.args,
+        "deps": step.deps,
+        "sites": o.sites,
+        "flows": o.flows,
         "crate": step.crate_name_or_stem(),
         "ok": o.ok,
         "counts": o.counts.map(|(v, e)| vec![v, e]),

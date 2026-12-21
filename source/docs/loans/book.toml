@@ -1,0 +1,19 @@
+[book]
+title = "Verifying Rust Aliasing and Higher-Order Functions through Demonic Loan Monitoring"
+description = "From Tree Borrows to modular verification of function-pointer contracts in Verus."
+language = "en"
+src = "src"
+
+[build]
+create-missing = false
+
+[rust]
+edition = "2021"
+
+[output.html]
+additional-css = ["theme/loans.css"]
+additional-js = ["theme/traces.js"]
+git-repository-url = "https://github.com/remi-delmas-3000/verus/tree/626abfcc46dfe15f49102e432afb44b6a86cd7f6/source"
+
+[output.html.playground]
+runnable = false

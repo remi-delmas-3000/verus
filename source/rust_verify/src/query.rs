@@ -532,14 +532,14 @@ impl<'tcx> Query<'tcx> {
 
         // Mode checking
 
-        let (function, erasure_modes, mut resolution_info) = vir::modes::check_function(
+        let (mut function, erasure_modes, mut resolution_info) = vir::modes::check_function(
             function_stubs.clone(),
             initial_wf.lookup.clone(),
             &function,
             &lookup,
         )
         .map_err(|e| self.emit_errors(e))?;
-        vir::loan_check::check_surface_context(&function, self.args.check_loans)
+        vir::loan_check::check_surface_context(&mut function, self.args.check_loans)
             .map_err(|e| self.emit_error(e))?;
         // Rule FP: coercions that drop an implied bound are recorded in both modes.
         if let Some(info) = &mut resolution_info {
@@ -702,12 +702,13 @@ impl<'tcx> Query<'tcx> {
                 crate::rust_to_vir_adts::confirmed_loan_layouts(&pre_crate.ctxt, &krate),
                 crate::driver::verifies_entire_crate(&self.args) && !self.args.no_verify,
                 self.args.loan_pointer_control,
-                self.args.rlimit,
             )
             .map_err(|e| self.emit_error(e))?;
             let mut details = self.func_details.lock().unwrap();
-            for (fun, status) in coverage {
-                details.entry(fun).or_default().physical_loans = Some(status);
+            for (fun, status, sites) in coverage {
+                let detail = details.entry(fun).or_default();
+                detail.physical_loans = Some(status);
+                detail.loan_sites = sites;
             }
             instrumented
         } else {

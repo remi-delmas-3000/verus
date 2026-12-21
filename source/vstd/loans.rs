@@ -2,6 +2,9 @@
 //! The compiler inserts calls after mode checking and resolution inference.
 use crate::prelude::*;
 
+#[doc(hidden)]
+pub mod transfer;
+
 verus! {
 
 /// The state of an open loan. `ResC`: Reserved, and read from elsewhere while protected.
@@ -51,6 +54,7 @@ pub ghost struct Mon {
 }
 
 pub ghost struct Ptr {
+    pub tag: Loan,       // the dynamic loan, including when W and T are both elsewhere
     pub under: bool,     // is `w` on my path
     pub under_t: bool,   // is `t` on my path
     pub alloc: Loan,     // the allocation I point into (named by its owner)
@@ -60,6 +64,19 @@ pub ghost struct Ptr {
     pub ahi: int,
 }
 
+/// The kind belongs to the pointer stored in a slot. In particular a raw
+/// cast changes its static kind but keeps the same provenance. The slot
+/// itself, when borrowed, has a different allocation and byte range.
+pub enum PointerKind { Shared, Mutable, RawConst, RawMut, Boxed }
+pub ghost struct Pointer { pub kind: PointerKind, pub loc: Ptr }
+
+pub open spec fn shared_pointer(p: Ptr) -> Pointer { Pointer { kind: PointerKind::Shared, loc: p } }
+pub open spec fn mutable_pointer(p: Ptr) -> Pointer { Pointer { kind: PointerKind::Mutable, loc: p } }
+pub open spec fn raw_const_pointer(p: Ptr) -> Pointer { Pointer { kind: PointerKind::RawConst, loc: p } }
+pub open spec fn raw_mut_pointer(p: Ptr) -> Pointer { Pointer { kind: PointerKind::RawMut, loc: p } }
+pub open spec fn box_pointer(p: Ptr) -> Pointer { Pointer { kind: PointerKind::Boxed, loc: p } }
+pub open spec fn pointer_tag(p: Pointer) -> Ptr { p.loc }
+
 /// Allocation and half-open byte interval designated by a reference.
 pub ghost struct Span { pub alloc: Loan, pub lo: int, pub hi: int }
 
@@ -68,6 +85,16 @@ impl Span {
     #[rustc_diagnostic_item = "verus::vstd::loans::Span::elems"]
     pub uninterp spec fn elems<I: Integer, J: Integer>(self, first: I, end: J) -> Span;
 }
+
+/// The current function returns with every incoming monitor unchanged.
+/// This is a postcondition, checked on all exits of a verified body.
+pub uninterp spec fn preserves_monitor() -> bool;
+
+/// A noncapturing shared callback meets the checked read-only interface.
+/// It may return a reborrow of its input or an immutable static. Ordinary
+/// value preconditions and guarantees are expressed separately via the
+/// callable's requires and ensures predicates.
+pub uninterp spec fn shared_callback<F>(callback: F) -> bool;
 
 /// The compiler resolves this observation against the reference's shadow tag.
 pub uninterp spec fn span<T: ?Sized>(r: &T) -> Span;
@@ -120,7 +147,7 @@ pub open spec fn element_range(base: Span, width: int, count: int, first: int, e
 }
 
 pub open spec fn mk(under: bool, under_t: bool, alloc: Loan, lo: int, hi: int, alo: int, ahi: int) -> Ptr {
-    Ptr { under, under_t, alloc, lo, hi, alo, ahi }
+    Ptr { tag: alloc, under, under_t, alloc, lo, hi, alo, ahi }
 }
 
 /// The access designated by `r` contains the watched location: same allocation, and the
@@ -206,7 +233,7 @@ pub open spec fn fresh_ok(m: Mon, name: Loan) -> bool {
 }
 
 pub open spec fn child(m: Mon, r: Ptr, name: Loan) -> Ptr {
-    mk(r.under || name == m.w, r.under_t || name == m.t, r.alloc, r.lo, r.hi, r.alo, r.ahi)
+    Ptr { tag: name, under: r.under || name == m.w, under_t: r.under_t || name == m.t, ..r }
 }
 
 /// The permission a new reference gets at the watched location. `r`: the place it is
@@ -294,7 +321,7 @@ pub open spec fn after_leave(m: Mon, name: Loan, y: Ptr) -> Mon {
 }
 
 pub open spec fn at_spec(r: Ptr, lo: int, hi: int) -> Ptr {
-    mk(r.under, r.under_t, r.alloc, lo, hi, r.alo, r.ahi)
+    Ptr { lo, hi, ..r }
 }
 
 /// The indexed element occupies a whole element-width inside the base span.
@@ -472,6 +499,16 @@ pub open spec fn mut_path_exit(r: MutableReturn, arg: Loan) -> Mon {
 }
 
 /// The immutable scalar already exists when control enters a function.
+/// Anonymous promoted storage may coincide with another immutable
+/// allocation. Leave that equality unconstrained at each promotion site.
+pub uninterp spec fn promotion_storage(site: int) -> int;
+
+/// Used only while installing the initial immutable world, before any
+/// user code executes. Re-encountering the same root is a no-op.
+pub open spec fn static_setup_ok(m: Mon, root: Loan) -> bool {
+    root.j == 2 && (fresh_ok(m,root) || after_alloc(m,root) == m)
+}
+
 pub open spec fn static_world(m: Mon, root: Loan, width: int) -> bool {
     let p = owner(m, root, width);
     &&& 0 < width
@@ -566,6 +603,309 @@ pub open spec fn shared_callback_exit(m: Mon, parent: Ptr, arg: Loan, width: int
     shared_callback_result(m, parent, arg, width, first, second, result, returned, root).0
 }
 
+/// Finite premises of the conversion rule for these two certified
+/// provider effects. A returned immutable static must have the advertised
+/// pointee size and designate the immutable allocation namespace.
+pub open spec fn shared_callback_refinement(
+    offered: int, required: int, returned: bool, root: Loan, result_width: int,
+) -> bool {
+    &&& offered == required
+    &&& result_width == offered
+    &&& !returned ==> root.j == 2
+}
+
+/// Check the two refinement implications once for every incoming watch,
+/// parent, name supply, and static identity. The converter instantiates this
+/// theorem only with an independently proved copy or static provider. The
+/// static's initialization is required in exactly the static case.
+pub proof fn shared_callback_refinement_sound(
+    offered: int, required: int, returned: bool, root: Loan, result_width: int,
+    m: Mon, p: Ptr, a: Loan, first: Loan, second: Loan, r: Loan,
+)
+    requires
+        shared_callback_refinement(offered, required, returned, root, result_width),
+        shared_callback_entry(m, p, a, offered, first, second, r),
+        !returned ==> static_world(m, root, result_width),
+    ensures
+        returned ==> shared_return_entry(m, p, a, required, r),
+        !returned ==> shared_static_entry(m, p, a, required, root, result_width, first, second, r),
+        shared_callback_choice(m, root, offered, returned),
+        shared_callback_result(m, p, a, offered, first, second, r, returned, root) ==
+            if returned {
+                (shared_return_exit(m, p, a, r), shared_return_tag(m, p, a, r))
+            } else {
+                (shared_static_exit(m, p, a, root, result_width, first, second, r),
+                 shared_static_tag(m, p, a, root, result_width, first, second, r))
+            },
+{
+}
+
+/// Aggregate the external reads of two frozen ranges. An arbitrary
+/// number of reads in a frozen reborrow chain have the same effect on
+/// pre-existing loans as the first read of the original parent.
+pub open spec fn read_pair(m: Mon, x: Ptr, y: Ptr) -> Mon {
+    let hx = hits(m, x);
+    let hy = hits(m, y);
+    let foreign = (hx && !x.under) || (hy && !y.under);
+    let own = (hx && x.under) || (hy && y.under);
+    let through = (hx && x.under_t) || (hy && y.under_t);
+    Mon {
+        ws: if foreign { for_ws(false, m) } else { m.ws },
+        wacc: m.wacc || own && m.ws is Open,
+        ta: if through { ta_up(m.ta, false) } else { m.ta },
+        ..m
+    }
+}
+
+/// Close the group of newly created shared loans. For the two watched
+/// names we need both their membership and their source, including the
+/// name of each predecessor on the selected path.
+pub open spec fn frozen_finish(m: Mon, add_w: bool, add_t: bool,
+                               w_source: Ptr, t_source: Ptr) -> Mon {
+    Mon {
+        ws: if add_w { W::Open(Perm::Frz) } else { m.ws },
+        wacc: if add_w { hits(m, w_source) } else { m.wacc },
+        wprot: m.wprot && !add_w,
+        tabove: if add_w { w_source.under_t } else { m.tabove },
+        ta: if add_t {
+            if hits(m, t_source) { TA::Read } else { TA::Nothing }
+        } else { m.ta },
+        tmade: m.tmade || add_t,
+        tprot: m.tprot && !add_t,
+        tcell: m.tcell && !add_t,
+        ..m
+    }
+}
+
+pub open spec fn frozen_result(m: Mon, p: Ptr, a: Loan, width: int,
+                              first: Loan, second: Loan, r: Loan, returned: bool, root: Loan)
+    -> (Mon, Ptr)
+{
+    let g = owner(m, root, width);
+    let arg = child(m, p, a);
+    let constant = child(m, g, first);
+    let shared = child(m, constant, second);
+    let source = if returned { arg } else { shared };
+    let w_input = m.w == a || m.w == r || (!returned && (m.w == first || m.w == second));
+    let t_input = m.t == a || m.t == r || (!returned && (m.t == first || m.t == second));
+    let wp = if m.w == a { p } else if m.w == r { source } else if m.w == first { g } else { constant };
+    let tp = if m.t == a || returned { p } else { g };
+    let old = read_pair(m, p, if returned { p } else { g });
+    (frozen_finish(old, w_input, t_input, wp, tp), child(m, source, r))
+}
+
+proof fn frozen_copy_exact(m: Mon, p: Ptr, a: Loan, width: int,
+                           first: Loan, second: Loan, r: Loan, root: Loan)
+    requires shared_callback_entry(m, p, a, width, first, second, r),
+    ensures
+        frozen_result(m, p, a, width, first, second, r, true, root) ==
+            (shared_return_exit(m, p, a, r), shared_return_tag(m, p, a, r)),
+{
+}
+
+proof fn frozen_static_exact(m: Mon, p: Ptr, a: Loan, width: int,
+                             first: Loan, second: Loan, r: Loan, root: Loan)
+    requires
+        shared_callback_entry(m, p, a, width, first, second, r),
+        shared_callback_choice(m, root, width, false),
+    ensures
+        frozen_result(m, p, a, width, first, second, r, false, root)
+            == shared_static_result(m, p, a, root, width, first, second, r),
+{
+    let g = owner(m, root, width);
+    let arg = child(m, p, a);
+    let base = child(m, g, first);
+    let shared = child(m, base, second);
+    let entered = borrowed(m, p, a, Perm::Frz, true);
+    let seen = borrowed(entered, g, first, Perm::Frz, false);
+    let retagged = borrowed(seen, base, second, Perm::Frz, false);
+    let last = borrowed(retagged, shared, r, Perm::Frz, false);
+    // All reads of the constant have the same range. Ending the
+    // argument protector cannot add a second change at this byte.
+    assert(entered.w == m.w && entered.t == m.t);
+    assert(seen.w == m.w && seen.t == m.t);
+    assert(retagged.w == m.w && retagged.t == m.t);
+    assert(last.ws == end_access(last, a, arg).ws);
+}
+
+pub proof fn frozen_result_exact(m: Mon, p: Ptr, a: Loan, width: int,
+                                first: Loan, second: Loan, r: Loan, returned: bool, root: Loan)
+    requires
+        shared_callback_entry(m, p, a, width, first, second, r),
+        shared_callback_choice(m, root, width, returned),
+    ensures
+        frozen_result(m, p, a, width, first, second, r, returned, root)
+            == shared_callback_result(m, p, a, width, first, second, r, returned, root),
+        frozen_callback_tag(m, p, a, width, first, second, r, returned, root)
+            == shared_callback_tag(m, p, a, width, first, second, r, returned, root),
+{
+    if returned {
+        frozen_copy_exact(m, p, a, width, first, second, r, root);
+    } else {
+        frozen_static_exact(m, p, a, width, first, second, r, root);
+    }
+}
+
+pub open spec fn frozen_callback_tag(m: Mon, parent: Ptr, arg: Loan, width: int,
+                                     first: Loan, second: Loan, result: Loan,
+                                     returned: bool, root: Loan) -> Ptr {
+    let source = if returned { child(m, parent, arg) }
+        else { child(m, child(m, owner(m, root, width), first), second) };
+    child(m, source, result)
+}
+
+pub open spec fn frozen_callback_exit(m: Mon, parent: Ptr, arg: Loan, width: int,
+                                      first: Loan, second: Loan, result: Loan,
+                                      returned: bool, root: Loan) -> Mon {
+    frozen_result(m, parent, arg, width, first, second, result, returned, root).0
+}
+
+/// Keep the precise definition inside the model. A user of this proof
+/// needs only the observations below. All entries and exits are related
+/// at the same watch, whether or not the watch selected an internal tag.
+pub closed spec fn sealed_callback_exit(m: Mon, p: Ptr, a: Loan, width: int, f: Loan,
+                                g: Loan, r: Loan, local: bool, root: Loan) -> Mon {
+    frozen_callback_exit(m, p, a, width, f, g, r, local, root)
+}
+
+pub open spec fn observed_frozen_step(m: Mon, n: Mon, p: Ptr, w_created: bool,
+                                     t_created: bool) -> bool {
+    let next = after_access(m, p, false);
+    &&& n.w == m.w && n.t == m.t && n.la == m.la && n.l == m.l
+    &&& n.wprot == m.wprot && n.tprot == m.tprot
+    &&& n.tmade == (m.tmade || t_created)
+    &&& consistent_permissions(n)
+    &&& (n.ws is NotYet) == (m.ws is NotYet && !w_created)
+    &&& (n.ws is Ended) == (m.ws is Ended)
+    &&& n.ws == W::Open(Perm::Act) ==> m.ws == W::Open(Perm::Act)
+    &&& (w_created || m.ws == W::Open(Perm::Frz)) ==> n.ws == W::Open(Perm::Frz)
+    &&& !w_created ==> n.tabove == m.tabove
+    &&& !t_created ==> n.tcell == m.tcell
+    &&& !t_created && m.t != m.la ==> n.ta == next.ta
+    &&& !t_created ==> (n.ta is Written) == (m.ta is Written)
+    &&& m.la.j != 2 ==> {
+        &&& !w_created ==> n.ws == next.ws && n.wacc == next.wacc
+        &&& !t_created ==> n.ta == next.ta
+    }
+}
+
+pub proof fn checked_callback(m: Mon, p: Ptr, a: Loan, width: int, f: Loan,
+                              g: Loan, r: Loan, local: bool, root: Loan) -> (n: Mon)
+    ensures
+        n == sealed_callback_exit(m,p,a,width,f,g,r,local,root),
+        shared_callback_entry(m,p,a,width,f,g,r) && shared_callback_choice(m, root, width, local)
+            && consistent_permissions(m) ==> {
+            let wc = m.w == a || m.w == r || (!local && (m.w == f || m.w == g));
+            let tc = m.t == a || m.t == r || (!local && (m.t == f || m.t == g));
+            &&& observed_frozen_step(m,n,p,wc,tc)
+            &&& access_ok(n, frozen_callback_tag(m,p,a,width,f,g,r,local,root), false)
+        },
+{
+    frozen_callback_exit(m,p,a,width,f,g,r,local,root)
+}
+
+
+/// Call with an immediately evaluated shared operand and a shared result.
+/// The operand, protected parameter, two possible static retags, return,
+/// and delivery have six distinct positions in the current activation.
+pub open spec fn callback_reserved(z: Loan, k: int, i: int) -> bool {
+    z.j == 1 && z.i == k && i <= z.site < i + 6
+}
+
+pub open spec fn callback_created(z: Loan, k: int, i: int, local: bool) -> bool {
+    callback_reserved(z, k, i) && (!local || z.site < i + 2 || z.site >= i + 4)
+}
+
+pub open spec fn callback_operand_entry(m: Mon, p: Ptr, width: int, k: int, i: int) -> bool {
+    &&& p.hi - p.lo == width
+    &&& consistent_permissions(m)
+    &&& access_ok(m, p, false)
+    &&& callback_reserved(m.w, k, i) ==> m.ws is NotYet
+    &&& callback_reserved(m.t, k, i) ==> !m.tmade
+}
+
+pub closed spec fn callback_operand_state(m: Mon, p: Ptr, k: int, i: int) -> Mon {
+    borrowed(m, p, ln(i, k, 1), Perm::Frz, false)
+}
+
+pub open spec fn callback_operand_choice(m: Mon, p: Ptr, width: int, k: int, i: int,
+                                         local: bool, root: Loan) -> bool {
+    shared_callback_choice(callback_operand_state(m, p, k, i), root, width, local)
+}
+
+pub open spec fn callback_operand_tag(m: Mon, p: Ptr, width: int, k: int, i: int,
+                                        local: bool, root: Loan) -> Ptr {
+    let operand = child(m, p, ln(i, k, 1));
+    let a = ln(i + 1, k, 1);
+    let first = ln(i + 2, k, 1);
+    let second = ln(i + 3, k, 1);
+    let r = ln(i + 4, k, 1);
+    let value = frozen_callback_tag(m, operand, a, width, first, second, r, local, root);
+    child(m, value, ln(i + 5, k, 1))
+}
+
+pub closed spec fn callback_operand_exit(m: Mon, p: Ptr, width: int, k: int, i: int,
+                                         local: bool, root: Loan) -> Mon {
+    let s = callback_operand_state(m, p, k, i);
+    let operand = child(m, p, ln(i, k, 1));
+    let a = ln(i + 1, k, 1);
+    let first = ln(i + 2, k, 1);
+    let second = ln(i + 3, k, 1);
+    let r = ln(i + 4, k, 1);
+    let value = frozen_callback_tag(s, operand, a, width, first, second, r, local, root);
+    let post = sealed_callback_exit(s, operand, a, width, first, second, r, local, root);
+    borrowed(post, value, ln(i + 5, k, 1), Perm::Frz, false)
+}
+
+proof fn operand_enters(m: Mon, p: Ptr, width: int, k: int, i: int)
+    requires callback_operand_entry(m, p, width, k, i),
+    ensures ({
+        let s = callback_operand_state(m, p, k, i);
+        let operand = child(m, p, ln(i, k, 1));
+        &&& borrow_ok(m, p, ln(i,k,1), Perm::Frz)
+        &&& observed_frozen_step(m, s, p, m.w == ln(i,k,1), m.t == ln(i,k,1))
+        &&& shared_callback_entry(s, operand, ln(i+1,k,1), width, ln(i+2,k,1), ln(i+3,k,1), ln(i+4,k,1))
+    }),
+{
+}
+
+pub proof fn check_callback_operand(m: Mon, p: Ptr, width: int, k: int, i: int,
+                                    local: bool, root: Loan) -> (n: Mon)
+    ensures
+        n == callback_operand_exit(m, p, width, k, i, local, root),
+        callback_operand_entry(m,p,width,k,i) && callback_operand_choice(m,p,width,k,i,local,root) ==> {
+            let tag = callback_operand_tag(m,p,width,k,i,local,root);
+            &&& observed_frozen_step(m,n,p,callback_created(m.w,k,i,local),callback_created(m.t,k,i,local))
+            &&& access_ok(n,tag,false)
+            &&& tag.tag == ln(i+5,k,1)
+            &&& tag.hi - tag.lo == width
+            &&& tag.alloc == (if local { p.alloc } else { root })
+        },
+{
+    let s = callback_operand_state(m,p,k,i);
+    let operand = child(m,p,ln(i,k,1));
+    let a = ln(i+1,k,1);
+    let first = ln(i+2,k,1);
+    let second = ln(i+3,k,1);
+    let r = ln(i+4,k,1);
+    let post = checked_callback(s,operand,a,width,first,second,r,local,root);
+    let value = frozen_callback_tag(s,operand,a,width,first,second,r,local,root);
+    if callback_operand_entry(m,p,width,k,i) && callback_operand_choice(m,p,width,k,i,local,root) {
+        operand_enters(m,p,width,k,i);
+        assert(borrow_ok(post,value,ln(i+5,k,1),Perm::Frz));
+        let n=borrowed(post,value,ln(i+5,k,1),Perm::Frz,false);
+        let tag = callback_operand_tag(m,p,width,k,i,local,root);
+        assert(access_ok(n,tag,false));
+        assert(tag.tag == ln(i+5,k,1));
+        assert(tag.hi - tag.lo == width);
+        assert(tag.alloc == (if local { p.alloc } else { root }));
+        assert(callback_created(m.w,k,i,local) ==> n.ws == W::Open(Perm::Frz));
+        assert(observed_frozen_step(m,n,p,callback_created(m.w,k,i,local),callback_created(m.t,k,i,local)));
+    }
+    borrowed(post,value,ln(i+5,k,1),Perm::Frz,false)
+}
+
+
 pub open spec fn shared_field_entry(m: Mon, parent: Ptr, arg: Loan, size: int, field: Loan,
                                     result: Loan, offset: int, width: int) -> bool {
     &&& shared_return_entry(m, parent, arg, size, result)
@@ -618,6 +958,396 @@ pub open spec fn consistent_permissions(m: Mon) -> bool {
     &&& m.ws == W::Open(Perm::Act) ==> m.wacc
 }
 
+/// A contiguous interval in the caller's namespace. In loops each
+/// invocation also has a fresh serial. Calls inside a provider reserve
+/// disjoint subintervals. No watch is excluded by the choice of site.
+pub open spec fn projection_name(base: Loan, offset: int) -> Loan {
+    ln(base.site + offset, base.i, base.j)
+}
+
+pub open spec fn projection_member(z: Loan, base: Loan, count: int) -> bool {
+    z.i == base.i && z.j == base.j && base.site <= z.site < base.site + count
+}
+
+pub open spec fn projection_entry(m: Mon, base: Loan, count: int) -> bool {
+    &&& consistent_permissions(m)
+    &&& projection_member(m.w, base, count) ==> m.ws is NotYet
+    &&& projection_member(m.t, base, count) ==> !m.tmade
+}
+
+pub open spec fn projection_input(m: Mon, p: Ptr) -> bool {
+    existing_tag(m, p) && access_ok(m, p, false)
+}
+
+pub open spec fn reserved(n: Mon) -> bool {
+    n.ws == W::Open(Perm::Res) || n.ws == W::Open(Perm::ResC)
+}
+
+pub open spec fn projection_permission(n: Mon, mutable: bool) -> bool {
+    n.ws is NotYet || n.ws == W::Open(Perm::Frz) || mutable && reserved(n)
+}
+
+/// The visible effect is the ordered reads of all frozen arguments.
+/// W and T can independently select an internal loan. In that case the
+/// callee still supplies its state, including the end of its protection.
+pub open spec fn projection_frame(
+    observed: Mon, n: Mon, base: Loan, count: int, mutable: bool,
+) -> bool {
+    let own_w = projection_member(n.w, base, count);
+    let own_t = projection_member(n.t, base, count);
+    &&& n.w == observed.w && n.t == observed.t && n.la == observed.la && n.l == observed.l
+    &&& consistent_permissions(n)
+    &&& if own_w {
+        &&& !n.wprot
+        &&& projection_permission(n, mutable)
+    } else {
+        &&& n.ws == observed.ws && n.wacc == observed.wacc
+        &&& n.wprot == observed.wprot && n.tabove == observed.tabove
+    }
+    &&& if own_t {
+        !n.tprot && (n.tmade ==> !(n.ta is Written))
+    } else {
+        &&& n.tmade == observed.tmade && n.tprot == observed.tprot
+        &&& n.ta == observed.ta && n.tcell == observed.tcell
+    }
+}
+
+pub open spec fn projection_result(
+    n: Mon, base: Loan, count: int, source: Ptr, r: Ptr, mutable: bool,
+) -> bool {
+    let own_w = projection_member(n.w, base, count);
+    let own_t = projection_member(n.t, base, count);
+    &&& mutable && own_w && r.under ==> reserved(n)
+    &&& r.alloc == source.alloc && r.lo == source.lo && r.hi == source.hi
+    &&& r.alo == source.alo && r.ahi == source.ahi
+    &&& projection_member(r.tag, base, count)
+    &&& source.under || r.tag == n.w ==> r.under
+    &&& source.under_t || r.tag == n.t ==> r.under_t
+    &&& r.under ==> source.under || own_w
+    &&& r.under_t ==> source.under_t || own_t
+    &&& projection_input(n, r)
+}
+
+
+pub open spec fn projection_post(
+    observed: Mon, n: Mon, base: Loan, count: int, source: Ptr, r: Ptr, mutable: bool,
+) -> bool {
+    &&& projection_frame(observed,n,base,count,mutable)
+    &&& projection_result(n,base,count,source,r,mutable)
+}
+
+pub closed spec fn sealed_frozen_read(m: Mon, p: Ptr) -> Mon {
+    after_access(m,p,false)
+}
+
+/// The returned state is the real read transition. In particular a read
+/// through a tag whose creation already read the same bytes is idempotent.
+pub proof fn checked_frozen_read(m: Mon, p: Ptr) -> (n: Mon)
+    ensures
+        n == sealed_frozen_read(m,p),
+        after_access(m,p,false) == m ==> n == m,
+        n.w == m.w && n.t == m.t && n.la == m.la && n.l == m.l,
+        n.wprot == m.wprot && n.tprot == m.tprot && n.tmade == m.tmade,
+        n.tabove == m.tabove && n.tcell == m.tcell,
+        n.ws == (if hits(m,p) && !p.under { for_ws(false,m) } else { m.ws }),
+        n.wacc == (m.wacc || hits(m,p) && p.under && m.ws is Open),
+        n.ta == (if hits(m,p) && p.under_t && !(m.ta is Written) { TA::Read } else { m.ta }),
+        consistent_permissions(m) ==> consistent_permissions(n),
+{
+    after_access(m,p,false)
+}
+
+#[verifier::opaque]
+pub closed spec fn sealed_read_borrow(m: Mon, p: Ptr, a: Loan, prot: bool, reserve: bool) -> Mon {
+    borrowed(m, p, a, init_perm(m, p, frz(), reserve, prot), prot)
+}
+
+pub open spec fn read_borrow_ok(m: Mon, p: Ptr, a: Loan) -> bool {
+    fresh_ok(m, a) && access_ok(m, p, false)
+}
+
+/// Check the authorization and expose a field-by-field normal form.
+/// In particular, a read through the new tag cannot activate it.
+pub proof fn checked_read_borrow(m: Mon, p: Ptr, a: Loan, prot: bool, reserve: bool) -> (n: Mon)
+    ensures
+        read_borrow_ok(m, p, a) == borrow_ok(m, p, a, init_perm(m,p,frz(),reserve,prot)),
+        n == sealed_read_borrow(m, p, a, prot, reserve),
+        n.w == m.w && n.t == m.t && n.la == m.la && n.l == m.l,
+        n.wprot == (if a == m.w { prot } else { m.wprot }),
+        n.tprot == (if a == m.t { prot } else { m.tprot }),
+        n.tmade == (m.tmade || a == m.t),
+        n.tabove == (if a == m.w { p.under_t } else { m.tabove }),
+        n.tcell == (m.tcell && a != m.t),
+        n.ws == (if a == m.w { W::Open(if reserve { Perm::Res } else { Perm::Frz }) }
+                 else if hits(m,p) && !p.under { for_ws(false, m) } else { m.ws }),
+        n.wacc == (if a == m.w { hits(m,p) } else { m.wacc || hits(m,p) && p.under && m.ws is Open }),
+        n.ta == (if a == m.t { if hits(m,p) { TA::Read } else { TA::Nothing } }
+                 else if hits(m,p) && p.under_t && !(m.ta is Written) { TA::Read } else { m.ta }),
+        consistent_permissions(m) && read_borrow_ok(m, p, a) && existing_tag(m, p) ==> {
+            &&& consistent_permissions(n)
+            &&& projection_input(n, child(m,p,a))
+            &&& after_access(n,child(m,p,a),false) == n
+            &&& (n.ws is Ended) == (m.ws is Ended)
+            &&& (n.ws is NotYet) == (m.ws is NotYet && a != m.w)
+            &&& n.ws == W::Open(Perm::Act) ==> m.ws == W::Open(Perm::Act)
+        },
+{
+    reveal(sealed_read_borrow);
+    borrowed(m, p, a, init_perm(m, p, frz(), reserve, prot), prot)
+}
+/// A private frame may have many independently selected parents. Expose
+/// the consequences needed for the next read, leaving the full transition
+/// sealed. This avoids unfolding the permission automaton for every earlier
+/// parent at every later obligation.
+pub proof fn checked_shared_step(m: Mon, p: Ptr, a: Loan, prot: bool, reserve: bool) -> (n: Mon)
+    ensures
+        n == sealed_read_borrow(m,p,a,prot,reserve),
+        consistent_permissions(m) && read_borrow_ok(m,p,a) && existing_tag(m,p) ==> {
+            &&& n.w == m.w && n.t == m.t && n.la == m.la && n.l == m.l
+            &&& n.wprot == (if a == m.w { prot } else { m.wprot })
+            &&& n.tprot == (if a == m.t { prot } else { m.tprot })
+            &&& n.tmade == (m.tmade || a == m.t)
+            &&& consistent_permissions(n)
+            &&& (n.ws is NotYet) == (m.ws is NotYet && a != m.w)
+            &&& (n.ws is Ended) == (m.ws is Ended)
+            &&& n.ws == W::Open(Perm::Act) ==> m.ws == W::Open(Perm::Act) && (p.under || !hits(m,p))
+            &&& (n.ta is Written) == (m.ta is Written && a != m.t)
+            &&& a == m.t && !hits(m,p) ==> n.ta is Nothing
+            &&& n.ta is Nothing || a == m.t || !(m.ta is Nothing)
+                || hits(m,p) && p.under_t
+        },
+{
+    checked_read_borrow(m,p,a,prot,reserve)
+}
+
+/// A read-only caller proves this sufficient condition at each protector
+/// before it removes any protection. This check does not apply to writers.
+pub open spec fn end_read_ok(m: Mon, name: Loan, tag: Ptr) -> bool {
+    &&& name == m.t ==> m.tprot
+    &&& end_reaches(m,name,tag) ==> for_ws(m.ta is Written, m) == m.ws
+}
+pub proof fn checked_read_end(m: Mon, name: Loan, tag: Ptr) -> (n: Mon)
+    ensures n == m, end_read_ok(m,name,tag) ==> leave_ok(m,name,tag) && n == end_access(m,name,tag),
+{
+    m
+}
+
+/// Keep the external reads and concrete events in lockstep. The watches
+/// may select private loans independently, including protected parameters.
+#[verifier::opaque]
+pub open spec fn projection_state(o: Mon, n: Mon, b: Loan, k: int, mutable: bool) -> bool {
+    &&& o.w == n.w && o.t == n.t && o.la == n.la && o.l == n.l
+    &&& consistent_permissions(n)
+    &&& if projection_member(o.w,b,k) {
+        projection_permission(n, mutable)
+    } else {
+        &&& n.ws == o.ws && n.wacc == o.wacc
+        &&& n.wprot == o.wprot && n.tabove == o.tabove
+    }
+    &&& if projection_member(o.t,b,k) {
+        n.tmade ==> !(n.ta is Written)
+    } else {
+        &&& n.tmade == o.tmade && n.tprot == o.tprot
+        &&& n.ta == o.ta && n.tcell == o.tcell
+    }
+}
+pub open spec fn read_done(o: Mon, b: Loan, k: int, p: Ptr) -> bool {
+    let t = after_access(o,p,false);
+    &&& projection_member(o.w,b,k) || (o.ws == t.ws && o.wacc == t.wacc)
+    &&& projection_member(o.t,b,k) || o.ta == t.ta
+}
+
+pub proof fn projection_advance(o: Mon, n: Mon, b: Loan, k: int, p: Ptr, a: Loan, prot: bool, repeated: bool, reserve: bool, mutable: bool)
+    -> (m: Mon)
+    ensures
+        m == sealed_read_borrow(n,p,a,prot,reserve),
+        projection_state(o,n,b,k,mutable) && projection_member(a,b,k) && (reserve ==> mutable)
+            && read_borrow_ok(n,p,a) && existing_tag(n,p) && (!repeated || read_done(o,b,k,p)) ==> {
+            let next = if repeated { o } else { after_access(o,p,false) };
+            &&& projection_state(next,m,b,k,mutable)
+            &&& consistent_permissions(m)
+            &&& read_done(next,b,k,child(n,p,a))
+            &&& m.w == n.w && m.t == n.t && m.la == n.la && m.l == n.l
+            &&& m.wprot == (if a == n.w { prot } else { n.wprot })
+            &&& m.tprot == (if a == n.t { prot } else { n.tprot })
+            &&& m.tmade == (n.tmade || a == n.t)
+            &&& m.ws == (if a == n.w { W::Open(if reserve { Perm::Res } else { Perm::Frz }) }
+                 else if hits(n,p) && !p.under { for_ws(false, n) } else { n.ws })
+            &&& m.ta == (if a == n.t { if hits(n,p) { TA::Read } else { TA::Nothing } }
+                 else if hits(n,p) && p.under_t && !(n.ta is Written) { TA::Read } else { n.ta })
+            &&& (m.ws is NotYet) == (n.ws is NotYet && a != n.w)
+            &&& (m.ws is Ended) == (n.ws is Ended)
+            &&& m.ws == W::Open(Perm::Act) ==> n.ws == W::Open(Perm::Act)
+            &&& projection_input(m, child(n,p,a))
+        },
+{
+    reveal(projection_state);
+    checked_read_borrow(n,p,a,prot,reserve)
+}
+
+/// A later materialization can only read through an existing leaf.
+/// The full transition is sealed to keep a chain of such copies linear.
+pub proof fn projection_copy(o: Mon, n: Mon, b: Loan, k: int, p: Ptr, a: Loan, reserve: bool, mutable: bool)
+    -> (m: Mon)
+    ensures
+        m == sealed_read_borrow(n,p,a,false,reserve),
+        projection_state(o,n,b,k,mutable) && projection_member(a,b,k) && (reserve ==> mutable)
+            && read_borrow_ok(n,p,a) && existing_tag(n,p) && read_done(o,b,k,p) ==> {
+            &&& projection_state(o,m,b,k,mutable)
+            &&& read_done(o,b,k,child(n,p,a))
+            &&& consistent_permissions(m)
+            &&& m.w == n.w && m.t == n.t && m.la == n.la && m.l == n.l
+            &&& m.wprot == n.wprot && m.tprot == n.tprot
+            &&& m.tmade == (n.tmade || a == n.t)
+            &&& (m.ws is NotYet) == (n.ws is NotYet && a != n.w)
+            &&& (m.ws is Ended) == (n.ws is Ended)
+            &&& reserved(m) == (reserved(n) || a == n.w && reserve)
+            &&& m.ws == W::Open(Perm::Act) ==> n.ws == W::Open(Perm::Act)
+            &&& m.ta is Nothing || !(n.ta is Nothing) || hits(n,p) && (p.under_t || a == n.t)
+        },
+{
+    reveal(projection_state);
+    projection_advance(o,n,b,k,p,a,false,true,reserve,mutable)
+}
+
+pub proof fn projection_begin(m: Mon, b: Loan, k: int, mutable: bool)
+    ensures projection_entry(m,b,k) ==> projection_state(m,m,b,k,mutable),
+{ reveal(projection_state); }
+
+/// A read at the end of a protector can conflict with a younger
+/// reservation which did not exist when the protecting loan was created.
+/// Perform the real end access, while every protector is still installed.
+pub open spec fn projection_end_ok(n: Mon, a: Loan, p: Ptr, b: Loan, k: int) -> bool {
+    &&& leave_ok(n,a,p)
+    &&& !projection_member(n.w,b,k) ==> end_access(n,a,p).ws == n.ws
+}
+
+/// For whole-slot transfers, each protected tag has seen only its
+/// original range. Its visible read has already been accounted for.
+pub open spec fn projection_read_exit(o: Mon, n: Mon, b: Loan, k: int, a: Loan, p: Ptr) -> bool {
+    &&& read_done(o,b,k,p)
+    &&& a == n.t ==> n.tprot && n.tmade && (n.ta is Nothing || hits(n,p))
+}
+
+#[verifier::opaque]
+pub closed spec fn sealed_end(n: Mon, a: Loan, p: Ptr) -> Mon {
+    end_access(n,a,p)
+}
+
+pub proof fn projection_read_end(o: Mon, n: Mon, b: Loan, k: int, a: Loan, p: Ptr, mutable: bool)
+    -> (r: Mon)
+    ensures
+        r == sealed_end(n,a,p),
+        projection_state(o,n,b,k,mutable) && projection_member(a,b,k)
+            && projection_read_exit(o,n,b,k,a,p) ==> {
+            &&& projection_end_ok(n,a,p,b,k)
+            &&& projection_state(o,r,b,k,mutable)
+            &&& r.w == n.w && r.t == n.t && r.la == n.la && r.l == n.l
+            &&& r.wprot == n.wprot && r.tprot == n.tprot && r.tmade == n.tmade
+            &&& r.ta == n.ta && consistent_permissions(r)
+            &&& reserved(n) == reserved(r)
+            &&& (r.ws is NotYet) == (n.ws is NotYet)
+            &&& (r.ws is Ended) == (n.ws is Ended)
+            &&& (r.ws == W::Open(Perm::Act)) == (n.ws == W::Open(Perm::Act))
+        },
+{
+    reveal(projection_state);
+    reveal(sealed_end);
+    end_access(n,a,p)
+}
+
+pub proof fn projection_end(o: Mon, n: Mon, b: Loan, k: int, a: Loan, p: Ptr, mutable: bool)
+    -> (r: Mon)
+    ensures
+        r == end_access(n,a,p),
+        projection_state(o,n,b,k,mutable) && projection_member(a,b,k)
+            && projection_end_ok(n,a,p,b,k) ==> {
+            &&& projection_state(o,r,b,k,mutable)
+            &&& reserved(n) ==> reserved(r)
+            &&& !(n.ws is Ended) ==> !(r.ws is Ended)
+        },
+{
+    reveal(projection_state);
+    end_access(n,a,p)
+}
+
+pub proof fn projection_close(o: Mon,n: Mon,b: Loan,k: int,a: Loan,mutable: bool)
+    -> (r: Mon)
+    ensures
+        r == unprotect(n,a),
+        projection_state(o,n,b,k,mutable) && projection_member(a,b,k) ==> projection_state(o,r,b,k,mutable),
+{
+    reveal(projection_state);
+    unprotect(n,a)
+}
+/// Independently of the number of returned pointers the caller gets one
+/// outcome for both watches. Every result is checked against this state.
+pub proof fn projection_finish(o: Mon, n: Mon, b: Loan, k: int, mutable: bool)
+    ensures
+        projection_state(o,n,b,k,mutable)
+            && (projection_member(n.w,b,k) ==> !n.wprot)
+            && (projection_member(n.t,b,k) ==> !n.tprot)
+        ==> projection_frame(o,n,b,k,mutable),
+{ reveal(projection_state); }
+
+/// The exit obligation. Retain the result's dynamic identity and both
+/// ancestry bits, even though the internal events are private.
+pub proof fn projection_done(o: Mon, n: Mon, b: Loan, k: int, p: Ptr, r: Ptr, mutable: bool)
+    ensures
+        ({
+            &&& projection_state(o,n,b,k,mutable)
+            &&& projection_member(n.w,b,k) ==> !n.wprot
+            &&& mutable && r.under && projection_member(n.w,b,k) ==> reserved(n)
+            &&& projection_member(n.t,b,k) ==> !n.tprot
+            &&& r.alloc == p.alloc && r.lo == p.lo && r.hi == p.hi
+            &&& r.alo == p.alo && r.ahi == p.ahi
+            &&& projection_member(r.tag,b,k)
+            &&& p.under || r.tag == n.w ==> r.under
+            &&& p.under_t || r.tag == n.t ==> r.under_t
+            &&& r.under ==> p.under || projection_member(n.w,b,k)
+            &&& r.under_t ==> p.under_t || projection_member(n.t,b,k)
+            &&& projection_input(n,r)
+        }) ==> projection_post(o,n,b,k,p,r,mutable),
+{ reveal(projection_state); }
+
+pub proof fn still_read(o: Mon, b: Loan, k: int, p: Ptr, q: Ptr)
+    ensures read_done(o,b,k,p) ==> read_done(after_access(o,q,false),b,k,p),
+{}
+
+pub proof fn projection_absorb_frame(
+    o: Mon, before: Mon, b: Loan, k: int, n: Mon, sub: Loan, count: int, mutable: bool, inner: bool,
+)
+    ensures
+        projection_state(o,before,b,k,mutable) && (inner ==> mutable)
+        && projection_member(sub,b,k) && sub.site + count <= b.site + k
+        && projection_frame(before,n,sub,count,inner)
+        ==> projection_state(o,n,b,k,mutable),
+{ reveal(projection_state); }
+
+pub proof fn projection_absorb_result(
+    o: Mon, n: Mon, b: Loan, k: int, sub: Loan, count: int, p: Ptr, tag: Ptr, mutable: bool, reserve: bool,
+)
+    ensures
+        projection_state(o,n,b,k,mutable) && projection_member(sub,b,k)
+        && sub.site + count <= b.site + k && projection_result(n,sub,count,p,tag,reserve)
+        && read_done(o,b,k,p) ==> read_done(o,b,k,tag),
+{ reveal(projection_state); }
+
+pub proof fn projection_absorb(o: Mon, before: Mon, b: Loan, k: int, n: Mon, sub: Loan, count: int, p: Ptr, tag: Ptr, mutable: bool)
+    ensures
+        projection_state(o,before,b,k,mutable)
+        && projection_member(sub,b,k) && sub.site + count <= b.site + k
+        && projection_post(before,n,sub,count,p,tag,mutable)
+        && read_done(o,b,k,p) ==> {
+            &&& projection_state(o,n,b,k,mutable)
+            &&& read_done(o,b,k,tag)
+        },
+{ reveal(projection_state); }
+pub proof fn projection_visible(o: Mon, n: Mon, b: Loan, k: int, p: Ptr, mutable: bool)
+    ensures projection_state(o,n,b,k,mutable) && read_done(o,b,k,p)
+        ==> projection_state(o,after_access(n,p,false),b,k,mutable),
+{ reveal(projection_state); }
+
 /// Straight-line activations reserve a namespace for their internal retags.
 /// The watch can choose any site in that namespace, including this argument.
 pub open spec fn fresh_frame(m: Mon, parent: Ptr, frame: int) -> bool {
@@ -632,7 +1362,13 @@ pub open spec fn shared_frame_entry(m: Mon, parent: Ptr, frame: int, width: int)
 }
 
 pub open spec fn mutable_frame_entry(m: Mon, parent: Ptr, frame: int, width: int) -> bool {
-    fresh_frame(m, parent, frame) && mut_scalar_entry(m, parent, ln(0, frame, 1), width, true)
+    // A writable range of a plain scalar cannot come from a frozen
+    // immutable static (namespace 2) or a promoted immutable slot (3).
+    // Shared parameters have no such restriction. Check this premise
+    // against the actual allocation at every caller of a mutable frame.
+    &&& parent.alloc.j != 2 && parent.alloc.j != 3
+    &&& fresh_frame(m, parent, frame)
+    &&& mut_scalar_entry(m, parent, ln(0, frame, 1), width, true)
 }
 
 /// At a watched byte, zero or more writes through subranges of the same
@@ -658,6 +1394,42 @@ pub open spec fn shared_frame_closed(entry: Mon, m: Mon, frame: int) -> bool {
     &&& m.t.j == 1 && m.t.i == frame ==> !m.tprot
     &&& !(m.w.j == 1 && m.w.i == frame) ==> m.wprot == entry.wprot
     &&& !(m.t.j == 1 && m.t.i == frame) ==> (m.tprot == entry.tprot && m.tmade == entry.tmade)
+}
+
+/// Outside the private namespace, match both watched components against
+/// one and the same action. Newly allocated internal loans may be watched
+/// too. Their protection has ended and no pointer escapes this activation.
+pub open spec fn visible_frame_step(expected: Mon, m: Mon, frame: int) -> bool {
+    &&& !(m.w.j == 1 && m.w.i == frame) ==> {
+        &&& m.ws == expected.ws
+        &&& m.wacc == expected.wacc
+        &&& m.tabove == expected.tabove
+    }
+    &&& !(m.t.j == 1 && m.t.i == frame) ==> m.ta == expected.ta && m.tcell == expected.tcell
+}
+
+/// The checked scalar can read its argument or, with a mutable argument,
+/// write to it. A callback may also read an immutable static. On those
+/// allocations we preserve lifetime and freshness, while allowing the
+/// additional foreign reads. The incoming watch is never reselected.
+pub open spec fn scalar_frame_post(entry: Mon, m: Mon, frame: int, parent: Ptr, mutable: bool) -> bool {
+    &&& shared_frame_closed(entry, m, frame)
+    &&& if entry.la.j == 2 || entry.la.j == 3 {
+        !(m.w.j == 1 && m.w.i == frame) ==> {
+            &&& (m.ws is NotYet) == (entry.ws is NotYet)
+            &&& (m.ws is Ended) == (entry.ws is Ended)
+            &&& m.ws == W::Open(Perm::Act) ==> entry.ws == W::Open(Perm::Act)
+        }
+    } else {
+        ||| visible_frame_step(after_access(entry, parent, false), m, frame)
+        ||| mutable && visible_frame_step(after_access(entry, parent, true), m, frame)
+    }
+}
+
+/// Calls in an isolated activation reserve one numerical key per dynamic
+/// visit. The loop serial is shared by all the sites in the activation.
+pub open spec fn frame_key(name: Loan, repeating: bool) -> int {
+    if repeating { name.i } else { name.site }
 }
 
 pub open spec fn shared_stored_entry(m: Mon, parent: Ptr, arg: Loan, size: int, result: Loan,
@@ -714,6 +1486,28 @@ pub open spec fn shared_enter(a: SharedAccesses, parent: Ptr, name: Loan, width:
     SharedAccesses { state: borrowed(a.state,parent,name,Perm::Frz,true),
                      allowed: a.allowed && shared_scalar_entry(a.state,parent,name,width) }
 }
+/// A forwarding provider operates on the complete input ranges. It need
+/// not know their sizes. The call site must supply frozen, full-range tags.
+pub open spec fn group_enter_frozen(a: SharedAccesses, parent: Ptr, name: Loan) -> SharedAccesses {
+    shared_enter(a, parent, name, parent.hi - parent.lo)
+}
+
+/// A read-only promoted slot containing `&()` has pointer width. It
+/// predates the call and is distinct from stack storage. The projection
+/// rule neither writes the slot nor lets its address escape. Sharing an
+/// immutable promotion across uses is therefore unobservable here.
+pub open spec fn promoted_root() -> Loan { ln(0, 0, 3) }
+
+pub open spec fn thin_pointer_bytes() -> int { (usize::BITS as int) / 8 }
+
+pub open spec fn promoted_slot(m: Mon) -> Ptr {
+    owner(m, promoted_root(), thin_pointer_bytes())
+}
+
+pub open spec fn promoted_world(m: Mon) -> bool {
+    static_world(m, promoted_root(), thin_pointer_bytes())
+}
+
 pub open spec fn shared_read(a: SharedAccesses, tag: Ptr) -> SharedAccesses {
     SharedAccesses { state: after_access(a.state,tag,false), allowed: a.allowed && access_ok(a.state,tag,false) }
 }
@@ -739,6 +1533,14 @@ pub open spec fn shared_group_state(a: SharedAccesses) -> Mon { a.state }
 /// Return-place retags run after protecting every argument and before ending any protector.
 pub open spec fn group_return_start(a: SharedAccesses, selected: Ptr) -> RecordAccess {
     RecordAccess { state: a.state, allowed: a.allowed, tag: selected }
+}
+
+pub open spec fn group_return_copy(a: RecordAccess, name: Loan) -> RecordAccess {
+    RecordAccess {
+        state: borrowed(a.state, a.tag, name, Perm::Frz, false),
+        allowed: a.allowed && borrow_ok(a.state, a.tag, name, Perm::Frz),
+        tag: child(a.state, a.tag, name),
+    }
 }
 
 pub open spec fn group_return_reborrow(a: RecordAccess, name: Loan) -> RecordAccess {
@@ -803,6 +1605,44 @@ pub open spec fn record_exit(a: RecordAccess, arg: Loan) -> Mon {
     after_leave(a.state,arg,a.tag)
 }
 
+
+/// A protected copy and transfer have the same external reads as a
+/// reborrow of the parent. Keep both dynamic names observable.
+pub open spec fn copy_return_tag(m: Mon, p: Ptr, a: Loan, r: Loan) -> Ptr {
+    child(m,child(m,p,a),r)
+}
+
+pub closed spec fn sealed_copy_exit(m: Mon, p: Ptr, a: Loan, r: Loan) -> Mon {
+    shared_return_exit(m,p,a,r)
+}
+
+pub proof fn checked_copy_exit(m: Mon, p: Ptr, a: Loan, r: Loan) -> (n: Mon)
+    ensures
+        n == sealed_copy_exit(m,p,a,r),
+        copy_return_tag(m,p,a,r) == shared_return_tag(m,p,a,r),
+        consistent_permissions(m) && existing_tag(m,p) && read_borrow_ok(m,p,a)
+            && fresh_ok(m,r) && a != r ==> {
+            &&& n.w == m.w && n.t == m.t && n.la == m.la && n.l == m.l
+            &&& n.wprot == m.wprot && n.tprot == m.tprot
+            &&& n.tmade == (m.tmade || a == m.t || r == m.t)
+            &&& (n.ws is NotYet) == (m.ws is NotYet && a != m.w && r != m.w)
+            &&& (n.ws is Ended) == (m.ws is Ended)
+            &&& consistent_permissions(n)
+            &&& projection_input(n,copy_return_tag(m,p,a,r))
+            &&& n.ws == (if a == m.w || r == m.w { W::Open(Perm::Frz) }
+                else if hits(m,p) && !p.under { for_ws(false,m) } else { m.ws })
+            &&& n.wacc == (if a == m.w || r == m.w { hits(m,p) }
+                else { m.wacc || hits(m,p) && p.under && m.ws is Open })
+            &&& n.tabove == (if a == m.w { p.under_t }
+                else if r == m.w { p.under_t || a == m.t } else { m.tabove })
+            &&& n.tcell == (m.tcell && a != m.t && r != m.t)
+            &&& n.ta == (if a == m.t || r == m.t { if hits(m,p) { TA::Read } else { TA::Nothing } }
+                else if hits(m,p) && p.under_t && !(m.ta is Written) { TA::Read } else { m.ta })
+        },
+{
+    shared_return_exit(m,p,a,r)
+}
+
 /// Loop head for a protected frozen argument with no nested reborrows.
 /// Entry already read the argument. On one watched byte, repeated writes
 /// through that same tag have the effect of the first write.
@@ -816,6 +1656,7 @@ pub open spec fn scalar_loop_state(initial: Mon, current: Mon, parent: Ptr, arg:
 /// At a loop head in an isolated frame, every name with a serial number
 /// at least `next` is still fresh. Protected call arguments have returned.
 pub open spec fn local_loop_state(initial: Mon, m: Mon, next: int) -> bool {
+    &&& consistent_permissions(m)
     &&& m.w == initial.w && m.t == initial.t && m.la == initial.la && m.l == initial.l
     &&& 0 <= next
     &&& next <= m.w.i ==> m.ws is NotYet
@@ -826,6 +1667,7 @@ pub open spec fn local_loop_state(initial: Mon, m: Mon, next: int) -> bool {
 /// The extent and ancestry of a live owner's tag survive the loop. The
 /// active permission is needed at bytes inside this allocation.
 pub open spec fn local_loop_owner(m: Mon, p: Ptr, width: int, next: int) -> bool {
+    &&& existing_tag(m, p) && p.tag == p.alloc
     &&& p.alloc.i < next
     &&& p.lo == p.alo && p.hi == p.ahi && p.hi - p.lo == width && in_bounds(p)
     &&& p.under == (p.alloc == m.w) && p.under_t == (p.alloc == m.t)

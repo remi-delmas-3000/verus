@@ -454,6 +454,22 @@ pub(crate) fn arg_is_poly(ctx: &Ctx, kind: &FunctionKind, mode: Mode, arg_typ: &
     is_spec || is_trait || typ_is_poly(ctx, arg_typ)
 }
 
+/// The pointwise monitor is a first-order model with concrete types. Its
+/// internal operations use the same native sorts as proof functions. A Poly
+/// boxing axiom at every field and argument of each state transition causes
+/// a large number of redundant quantifier instantiations for repeated calls.
+/// Keep the regular signature for generic observations and trait functions.
+fn monitor_type(path: &crate::ast::Path) -> bool {
+    matches!(path.krate, crate::ast::CrateId::Vstd)
+        && matches!(path.segments.first(), Some(crate::ast::Segment::T(module, 0))
+            if module.as_str() == "loans")
+}
+
+fn monitor_operation(f: &FunctionSstX) -> bool {
+    matches!(f.kind, FunctionKind::Static) && f.typ_params.is_empty()
+        && monitor_type(&f.name.path)
+}
+
 fn visit_exp(ctx: &Ctx, state: &mut State, exp: &Exp) -> Exp {
     let mk_exp = |e: ExpX| SpannedTyped::new(&exp.span, &exp.typ, e);
     let mk_exp_typ = |t: &Typ, e: ExpX| SpannedTyped::new(&exp.span, t, e);
@@ -488,7 +504,7 @@ fn visit_exp(ctx: &Ctx, state: &mut State, exp: &Exp) -> Exp {
                     None => panic!("unknown function: {:?}", name),
                 };
 
-                let is_spec = function.mode == Mode::Spec;
+                let is_spec = function.mode == Mode::Spec && !monitor_operation(function);
                 let is_trait = !matches!(function.kind, FunctionKind::Static);
                 let mut args: Vec<Exp> = Vec::new();
                 for (par, arg) in function.pars.iter().zip(exps.iter()) {
@@ -518,7 +534,7 @@ fn visit_exp(ctx: &Ctx, state: &mut State, exp: &Exp) -> Exp {
             }
             CallFun::InternalFun(InternalFun::OpenInvariantMask(name, _i)) => {
                 let function = &ctx.func_sst_map[name].x;
-                let is_spec = function.mode == Mode::Spec;
+                let is_spec = function.mode == Mode::Spec && !monitor_operation(function);
                 let is_trait = !matches!(function.kind, FunctionKind::Static);
                 let mut args: Vec<Exp> = Vec::new();
                 for (par, arg) in function.pars.iter().zip(exps.iter()) {
@@ -566,6 +582,8 @@ fn visit_exp(ctx: &Ctx, state: &mut State, exp: &Exp) -> Exp {
                 let field = crate::ast_util::get_field(fields, &binder.name);
                 let e = if typ_is_poly(ctx, &field.a.0) {
                     visit_exp_poly(ctx, state, &binder.a)
+                } else if matches!(path, Dt::Path(path) if monitor_type(path)) {
+                    visit_exp_native(ctx, state, &binder.a)
                 } else {
                     // Force an expression of the form unbox(...) to match triggers with unbox:
                     let e = visit_exp_poly(ctx, state, &binder.a);
@@ -666,7 +684,11 @@ fn visit_exp(ctx: &Ctx, state: &mut State, exp: &Exp) -> Exp {
                     let field = crate::ast_util::get_field(fields, field);
 
                     // Force an expression of the form unbox(...) to match triggers with unbox:
-                    let e1 = coerce_exp_to_poly(ctx, &e1);
+                    let e1 = if matches!(datatype, Dt::Path(path) if monitor_type(path)) {
+                        e1
+                    } else {
+                        coerce_exp_to_poly(ctx, &e1)
+                    };
                     let e1 = coerce_exp_to_native(ctx, &e1);
 
                     let exprx = ExpX::UnaryOpr(op.clone(), e1);
@@ -864,7 +886,7 @@ fn visit_stm(ctx: &Ctx, state: &mut State, stm: &Stm) -> Stm {
         } => {
             let (is_polys, function) = if let crate::sst::CallTarget::Fun(fun) = fun {
                 let function = &ctx.func_sst_map[fun].x;
-                let is_spec = function.mode == Mode::Spec;
+                let is_spec = function.mode == Mode::Spec && !monitor_operation(function);
                 let is_trait = !matches!(function.kind, FunctionKind::Static);
                 let is_polys: Vec<bool> = function
                     .pars
@@ -1296,7 +1318,11 @@ fn visit_function(ctx: &Ctx, function: &FunctionSst) -> FunctionSst {
     let types = ScopeMap::new();
     let is_trait = !matches!(kind, FunctionKind::Static);
     let poly_pars =
-        if function_mode == Mode::Spec || is_trait { InsertPars::Poly } else { InsertPars::Native };
+        if function_mode == Mode::Spec && !monitor_operation(&function.x) || is_trait {
+            InsertPars::Poly
+        } else {
+            InsertPars::Native
+        };
     let poly_ret = if is_trait && (*ens_has_return || function_mode == Mode::Spec) {
         InsertPars::Poly
     } else {

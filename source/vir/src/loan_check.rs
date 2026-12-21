@@ -1,6 +1,7 @@
 //! Resource ownership checks inserted into the verification copy of the VIR.
 //! A tracked place remains physically readable after its resource has been
 //! transferred. Represent its logical initialization explicitly in the VC.
+mod callable;
 mod fn_pointer;
 pub use fn_pointer::check_uses as check_fn_pointer_uses;
 mod physical;
@@ -41,14 +42,43 @@ pub fn scalar_value_signature(
         && params.iter().all(scalar) && scalar(ret)
 }
 
+/// A per-site derivation recorded before simplifying the verification copy.
+/// Emitting an assertion and proving it are separate stages.
+#[derive(Clone, serde::Serialize)]
+pub struct LoanSite {
+    pub id: crate::messages::AstId,
+    pub kind: &'static str,
+    pub span: String,
+    pub providers: Vec<String>,
+    pub coercions: Vec<crate::messages::AstId>,
+    pub causes: Vec<String>,
+    pub residuals: Vec<LoanResidual>,
+    pub type_arguments: Vec<LoanType>,
+    pub origin: Option<usize>,
+    pub rule: &'static str,
+    pub obligations: Vec<String>,
+}
+
+impl LoanSite {
+    fn new(kind: &'static str, at: &Span, providers: Vec<String>, residuals: Vec<LoanResidual>, rule: &'static str) -> Self {
+        Self {
+            id: at.id, kind, span: at.as_string.to_string(), providers, coercions: vec![], causes: vec![],
+            residuals, type_arguments: vec![], origin: None, rule, obligations: vec![],
+        }
+    }
+}
+
 /// Describes instrumentation coverage separately from the SMT verdict.
 #[derive(Clone, serde::Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum PhysicalCoverage {
     LocalFrameInstrumented,
+    PointerFlowInstrumented { flow: Arc<LoanFlow> },
+    SharedGroupFrameInstrumented { inputs: Arc<Vec<(usize, usize)>> },
+    SharedProjectionInstrumented { parameter: usize, inputs: Arc<Vec<usize>>, sites: usize, promoted: bool, mutable: bool },
     GenericArgumentReturnInstrumented { parameter: usize, type_parameter: usize, mutable: bool },
     ConditionalScalarCalleeInstrumented { parameter: usize, width: usize, actions: Arc<Vec<LoanParameterAccess>> },
-    ParameterReturnInstrumented { inputs: Arc<Vec<(usize, usize)>>, mutable: Arc<Vec<bool>>, path: Arc<LoanParameterReturn> },
+    ParameterReturnInstrumented { inputs: Arc<Vec<(usize, usize)>>, mutable: Arc<Vec<bool>>, actions: Arc<Vec<LoanParameterAccess>>, path: Arc<LoanParameterReturn> },
     MixedParametersInstrumented { inputs: Arc<Vec<(usize,usize)>>, mutable: Arc<Vec<bool>>, actions: Arc<Vec<LoanParameterAccess>> },
     SharedParametersInstrumented { inputs: Arc<Vec<(usize,usize)>>, reads: Arc<Vec<usize>> },
     SharedScalarCalleeInstrumented { parameter: usize, width: usize },
@@ -62,13 +92,14 @@ pub enum PhysicalCoverage {
     MutableArgumentReturnInstrumented { parameter: usize, width: usize },
     MutableFieldReturnInstrumented { parameter: usize, width: usize, offset: usize, field_width: usize, layouts: Arc<Vec<Dt>> },
     ConditionalMutableFieldReturnInstrumented { parameter: usize, width: usize, path: Arc<MutableReturnPath>, field_width: usize, layouts: Arc<Vec<Dt>> },
-    SharedFrameBodyInstrumented { parameter: usize, width: usize },
-    MutableFrameBodyInstrumented { parameter: usize, width: usize },
+    SharedFrameBodyInstrumented { parameter: usize, width: usize, effect: Option<ScalarLoanAccess> },
+    MutableFrameBodyInstrumented { parameter: usize, width: usize, effect: Option<ScalarLoanAccess> },
     SharedSliceCalleeInstrumented { parameter: usize, element_width: usize },
     MutableSliceCalleeInstrumented { parameter: usize, element_width: usize, actions: Arc<Vec<LoanSliceAccess>> },
     MutableScalarCalleeInstrumented { parameter: usize, width: usize, access: ScalarLoanAccess },
     NoLocalOwnerSelected,
     ValueCalleePreservesMonitor,
+    ScalarIdentity,
     ParameterNeedsLowering,
     ReturnedReferenceNeedsLowering,
     MissingCallContract { callee: String, span: String },
@@ -84,6 +115,7 @@ impl PhysicalCoverage {
     pub fn reason(&self) -> String {
         match self {
             Self::NoLocalOwnerSelected => "no local owner is monitored".into(),
+            Self::ScalarIdentity => "only scalar instances of this identity are covered".into(),
             Self::ValueCalleePreservesMonitor => "the body only preserves the monitor".into(),
             Self::ParameterNeedsLowering => "a parameter needs lowering".into(),
             Self::ReturnedReferenceNeedsLowering => "the returned reference needs lowering".into(),
@@ -96,7 +128,7 @@ impl PhysicalCoverage {
     }
 
     pub fn instruments(&self) -> bool {
-        !matches!(self, Self::NoLocalOwnerSelected | Self::ValueCalleePreservesMonitor
+        !matches!(self, Self::NoLocalOwnerSelected | Self::ValueCalleePreservesMonitor | Self::ScalarIdentity
             | Self::ParameterNeedsLowering | Self::ReturnedReferenceNeedsLowering
             | Self::MissingCallContract { .. } | Self::UnsupportedBody { .. }
             | Self::ModelUnavailable | Self::ProofBody)
@@ -104,6 +136,12 @@ impl PhysicalCoverage {
 
     pub fn scalar_effect(&self) -> Option<ScalarLoanEffect> {
         match *self {
+            Self::SharedFrameBodyInstrumented { parameter, width, effect: Some(ref access) }
+            | Self::MutableFrameBodyInstrumented { parameter, width, effect: Some(ref access) } =>
+                Some(ScalarLoanEffect { parameter, width, access: access.clone() }),
+            Self::SharedProjectionInstrumented { parameter, ref inputs, sites, promoted, mutable } => Some(ScalarLoanEffect {
+                parameter, width: 0, access: ScalarLoanAccess::SharedProjection { inputs: inputs.clone(), sites, promoted, mutable },
+            }),
             Self::StoredRecordCalleeInstrumented { parameter, width, ref datatype, ref actions } => {
                 Some(ScalarLoanEffect { parameter, width, access: ScalarLoanAccess::StoredRecord {
                     datatype: datatype.clone(), actions: actions.clone(),
@@ -119,10 +157,10 @@ impl PhysicalCoverage {
                     inputs: Arc::new(vec![(parameter,width)]), mutable: Arc::new(vec![true]), actions: actions.clone(),
                 } })
             }
-            Self::ParameterReturnInstrumented { ref inputs, ref mutable, ref path } => {
+            Self::ParameterReturnInstrumented { ref inputs, ref mutable, ref actions, ref path } => {
                 let &(parameter, width) = inputs.first()?;
                 Some(ScalarLoanEffect { parameter, width, access: ScalarLoanAccess::ParameterReturn {
-                    inputs: inputs.clone(), mutable: mutable.clone(), path: path.clone(),
+                    inputs: inputs.clone(), mutable: mutable.clone(), actions: actions.clone(), path: path.clone(),
                 } })
             }
             Self::MixedParametersInstrumented { ref inputs, ref mutable, ref actions } => {
@@ -864,8 +902,8 @@ fn instrument_body(
 /// sees only the pointer type (`fn_pointer::Checked::escaping`): when the
 /// pointer type has a callback interface, the body asserts the refinement of
 /// the target's proved effect to that interface, or the conversion is
-/// rejected. The assertions are closed formulas over fresh spec variables, so
-/// they hold or fail independently of the body's own coverage.
+/// rejected. The premises of the general vstd theorem are closed formulas
+/// and hold or fail independently of the body's own coverage.
 fn refine_escaping(
     body: &Expr,
     checked: Option<&fn_pointer::Checked>,
@@ -880,11 +918,10 @@ fn refine_escaping(
             return Err(error(span, format!(
                 "loan check: `{name}` is converted to a function pointer whose type has a callback interface, and the pointer reaches code that sees only that type; `{name}` has no proved loan effect, so the conversion cannot prove refinement")));
         };
-        let Some((decls, obligation)) = model.interface_refinement(span, effect, width) else {
+        let Some(obligation) = model.interface_refinement(span, effect, width) else {
             return Err(error(span, format!(
                 "loan check: the proved loan effect of `{name}` is not admitted by the callback interface of this pointer type")));
         };
-        stmts.extend(decls);
         stmts.push(Spanned::new(span.clone(), StmtX::Expr(SpannedTyped::new(
             span,
             &Arc::new(TypX::Datatype(Dt::Tuple(0), Arc::new(vec![]), Arc::new(vec![]))),
@@ -908,8 +945,7 @@ pub fn instrument(
     layouts: HashMap<Dt, Arc<LoanLayout>>,
     checking_local_callees: bool,
     pointer_control: bool,
-    default_rlimit: f32,
-) -> Result<(Krate, Vec<(Fun, PhysicalCoverage)>), VirErr> {
+) -> Result<(Krate, Vec<(Fun, PhysicalCoverage, Vec<LoanSite>)>), VirErr> {
     let types = krate.datatypes.iter().map(|d| (d.x.name.clone(), d.clone())).collect();
     let signatures = krate
         .functions
@@ -936,6 +972,7 @@ pub fn instrument(
         }
     }
     let mut model = physical::Model::new(&value_crate, layouts);
+    for f in &value_crate.functions { callable::validate(f, &model)?; }
     model.control = pointer_control;
     model.spatial_posts = posts;
     // Rule FP, checker B: the provenance edges of calls through recorded
@@ -960,22 +997,14 @@ pub fn instrument(
         }
     }
     let mut lowering = fn_pointer::Lowering::new();
-    let mut interface_counts: HashMap<Fun, usize> = HashMap::new();
     for f in &mut Arc::make_mut(&mut value_crate).functions {
         if let Some(checked) = pointer_checks.get(&f.x.name)
             && (!checked.lowered.is_empty() || !checked.plain.is_empty() || !checked.opaque.is_empty())
             && let Some(body) = &f.x.body
         {
-            let before = lowering.interfaces.len();
             let body = lowering.lower(body, checked, &model)?;
-            if lowering.interfaces.len() > before {
-                interface_counts.insert(f.x.name.clone(), lowering.interfaces.len() - before);
-            }
             Arc::make_mut(f).x.body = Some(body);
         }
-    }
-    for (fun, effect) in &lowering.effects {
-        model.effects.insert(fun.clone(), effect.clone());
     }
     for (fun, targets) in &lowering.aliases {
         model.effect_aliases.insert(fun.clone(), targets.clone());
@@ -998,6 +1027,9 @@ pub fn instrument(
             let result = physical::instrument(f, body, info, &model);
             if checking_local_callees {
                 match &result {
+                    Ok((_, PhysicalCoverage::ScalarIdentity)) => {
+                        model.value_identities.insert(f.x.name.clone());
+                    }
                     Ok((_, PhysicalCoverage::ValueCalleePreservesMonitor)) => {
                         model.preserving.insert(f.x.name.clone());
                     }
@@ -1016,18 +1048,21 @@ pub fn instrument(
     // that explicitly needed a still-missing effect and only after a new effect
     // was discovered. A cycle cannot certify itself.
     let mut candidates: Vec<_> = krate.functions.iter().filter(|f| {
-        model.scalar_parameter(f).is_some() || physical::shared_group_signature(f).is_some()
+        model.scalar_parameter(f).is_some() || physical::shared_group_signature(f).is_some() || physical::has_projection_signature(f)
     }).collect();
     loop {
         let mut retry=Vec::new();
         let mut progress=false;
         for f in candidates {
             let (Some(info),Some(body))=(infos.get(&f.x.name),f.x.body.as_ref()) else {continue};
+            physical::check_transfer_model(&model, f)?;
             let result=physical::instrument(f,body,info,&model);
             if checking_local_callees {
                 match &result {
                     Ok((_,status)) => {
-                        if let Some(effect)=status.scalar_effect() {
+                        if let PhysicalCoverage::PointerFlowInstrumented { flow } = status {
+                            progress |= model.pointer_flows.insert(f.x.name.clone(), flow.clone()).is_none();
+                        } else if let Some(effect)=status.scalar_effect() {
                             progress |= model.effects.insert(f.x.name.clone(),effect).is_none();
                         }
                     }
@@ -1058,6 +1093,33 @@ pub fn instrument(
                 && !status.scalar_effect().is_some_and(|e| e.access.returns_reference()) {
                 return Err(error(&f.span, "cannot check the public span postcondition without the return tag on every path"));
             }
+            if let Some(checked) = pointer_checks.get(&f.x.name) {
+                for (call, target, origin, coercion) in &checked.tracked {
+                    if !model.effects.get(target).is_some_and(|e| e.parameter == *origin
+                        && matches!(e.access, ScalarLoanAccess::SharedProjection { .. })) {
+                        return Err(error(call, format!(
+                            "loan check: tracked ownership alone cannot justify a pending call. Verify that `{}` returns the loan from argument {} without retaining another copy",
+                            crate::ast_util::fun_as_friendly_rust_name(target), origin))
+                            .secondary_label(coercion, "this conversion carries a lifetime obligation"));
+                    }
+                }
+                for (call, _, coercion) in &checked.physical {
+                    if let Some((target, origin)) = checked.lowered.get(&call.id)
+                        .map(|t| (t, checked.edges[&call.id].parameter))
+                        .or_else(|| checked.inherited.get(&call.id).map(|(t, i)| (t, *i))) {
+                        if !model.effects.get(target).is_some_and(|e| {
+                            e.parameter == origin && e.access.returns_reference()
+                                && (!checked.bounded.contains(&call.id)
+                                    || matches!(e.access, ScalarLoanAccess::SharedProjection { .. }))
+                        }) {
+                            return Err(error(call, format!(
+                                "loan check: cannot prove this call with a pending lifetime obligation. Provider `{}` must establish the monitor effect and return tag for argument {}",
+                                crate::ast_util::fun_as_friendly_rust_name(target), origin))
+                                .secondary_label(coercion, "this coercion requires a checked provider contract"));
+                        }
+                    }
+                }
+            }
             if let Some(checked) = pointer_checks.get(&f.x.name)
                 && let Some((call, what, coercion)) = checked.physical.first()
                 && !status.instruments()
@@ -1068,20 +1130,37 @@ pub fn instrument(
             }
             let body = lowering.restore(&body)?;
             let body = refine_escaping(&body, pointer_checks.get(&f.x.name), &model)?;
-            // Each call through a callback interface makes the solver refute
-            // both admitted outcomes for the rest of the body. Measured on
-            // `apply` (one such call): 36.75M rlimit units against the
-            // default limit of 30M (rlimit 10), evidence/tbmon/runs/
-            // 2026-12-19-apply-demo. A body with k such calls gets 3k times
-            // the default limit, unless the function sets its own.
-            if let Some(k) = interface_counts.get(&f.x.name)
-                && status.instruments()
-                && f.x.attrs.rlimit.is_none()
-                && default_rlimit.is_finite()
-            {
-                Arc::make_mut(&mut Arc::make_mut(f).x.attrs).rlimit = Some(default_rlimit * 3.0 * *k as f32);
+            let mut sites = pointer_checks.get(&f.x.name).map(|c| c.sites.clone()).unwrap_or_default();
+            callable::check_body(f, &body, &status, &model, &mut sites)?;
+            if !sites.is_empty() {
+                let mut lowered = HashMap::new();
+                crate::ast_visitor::expr_visitor_walk(&body, &mut |e| {
+                    if let ExprX::AssertAssume { is_assume: false, msg: Some(m), .. } = &e.x
+                        && m.note.starts_with("loan check:") {
+                        for site in sites.iter_mut().filter(|s| s.id == e.span.id) {
+                            site.obligations.push(m.note.clone());
+                        }
+                    }
+                    if let ExprX::Call { target: CallTarget::Fun(_, name, ..), .. } = &e.x
+                        && (**name == *crate::def::nonstatic_call_fun(false)
+                            || pointer_checks[&f.x.name].inherited.get(&e.span.id).is_some_and(|(t, _)| name == t)) {
+                        *lowered.entry(e.span.id).or_insert(0usize) += 1;
+                    }
+                    crate::ast_visitor::VisitorControlFlow::Recurse
+                });
+                for site in &mut sites {
+                    if matches!(site.kind, "call" | "direct_call") {
+                        let emitted = lowered.get(&site.id) == Some(&1) && !site.obligations.is_empty();
+                        if let Some((call, _, coercion)) = pointer_checks[&f.x.name].physical.iter().find(|(s, ..)| s.id == site.id)
+                            && !emitted {
+                            return Err(error(call, "loan check: the pending call is missing its physical proof")
+                                .secondary_label(coercion, "this conversion requires a proof at each invocation"));
+                        }
+                        if !emitted && site.residuals.is_empty() { site.rule = "unsupported_call"; }
+                    }
+                }
             }
-            coverage.push((f.x.name.clone(), status));
+            coverage.push((f.x.name.clone(), status, sites));
             surface::reject_residual(&body)?;
             let no_calls = HashMap::new();
             let calls = pointer_checks.get(&f.x.name).map_or(&no_calls, |c| &c.edges);

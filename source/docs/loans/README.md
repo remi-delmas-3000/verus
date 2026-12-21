@@ -1,5 +1,56 @@
 # Loan checker design notes (experimental feature)
 
+## Verifying Rust Aliasing and Higher-Order Functions through Demonic Loan Monitoring
+
+**Ten-page overview.** [Demonic loan monitoring and function-pointer contracts in Verus](latex/dlm-fpc-brief.tex) follows one rustc #25860 program from the lost lifetime to the failed read. Run `python3 docs/loans/pdf.py --brief` from `verus/source/` to typeset it as `docs/loans/print/dlm-fpc-brief.pdf`. The short edition only needs Python and XeLaTeX.
+
+For the full book, start with [The last read](src/introduction.md) or browse the
+[31 chapters and appendices](src/SUMMARY.md). The book starts with Tree
+Borrows, derives a monitor for one arbitrary byte and loan, and proves a
+reduction in Lean for a restricted event machine. The second half develops
+function-pointer contracts, the lifetime requirement lost in rustc #25860,
+and how to distinguish proved obligations from missing coverage in the fork.
+
+From `verus/source/`, build the edition you want.
+
+```sh
+mdbook build docs/loans
+python3 docs/loans/pdf.py
+```
+
+Open `docs/loans/book/index.html` for the two interactive traces.
+The print build writes `demonic-loan-monitoring.pdf` and a standalone
+`demonic-loan-monitoring.tex` under `docs/loans/print/`. The LaTeX
+edition includes static traces and the complete Lean sources. It uses
+Pandoc 3 and XeLaTeX. Build either edition from the checkout to expand
+the example and proof excerpts.
+
+The [reproduction guide](src/appendix/reproduce.md) gives tool versions,
+commands and expected results. `python3 docs/loans/check.py --all` runs
+the book checks, Lean axiom audit, Miri schedules and focused Verus probes.
+The full regression suite runs separately.
+
+For the earlier account starting with the compiler issue, read the
+[step-by-step walkthrough](WALKTHROUGH.md).
+
+## Current development guides
+
+| Question | Read |
+| --- | --- |
+| Which contracts can I write today, and how should failures be explained? | [Current syntax, proposed refinements and diagnostic examples](CONTRACTS-AND-DIAGNOSTICS.md) |
+| What does the code actually prove? | [FPC and DLM implementation audit](FPC-DLM-AUDIT.md) |
+| What should the next development shift deliver? | [Nightshift goal and requirement register](NIGHTSHIFT.md) |
+| When does monitoring a single observation suffice? | [Pointwise framing](POINTWISE-FRAMING.md) and [Lean proofs](lean/Pointwise.lean) |
+| Does one watch give the same verdict across a function call? | [Modular loan monitoring](MODULAR-LOANS.md) and [Lean proofs and counterexamples](lean/ModularLoans.lean) |
+| What if a watch misses a protector release? | [The two-byte experiment](src/02-demonic-monitoring/release.md), [the reduction](src/03-mathematical-foundations/reduction.md) and [its Lean proof](lean/Protectors.lean) |
+
+The author of an external body is responsible for its complete interface.
+Checked code must justify every stronger assumption. See the
+[trust clarification](WALKTHROUGH.md#where-responsibility-changes-at-an-external-body)
+when reading earlier conclusions about x03.
+
+## Historical design notes
+
 This folder holds the design notes of an experimental extension of Verus that is not part of
 upstream Verus: a loan checker, enabled by `--check-loans`, that checks Tree Borrows
 obligations in place of rustc's lifetime checking, and its extension to function pointers.
@@ -22,10 +73,10 @@ current behavior of the code is what the tests in
 | [ALIASING-RECHECK-DESIGN.md](ALIASING-RECHECK-DESIGN.md) | Re-checking aliasing by instrumentation, why watching one loan is sound, and loop invariants. |
 | [LOAN-TRACKING-IN-VERUS.md](LOAN-TRACKING-IN-VERUS.md) | The first note: tracking loans by extending the encoding of references and pointers. |
 
-A first reading takes the user guide, then the requirements, then the function-pointer
+After the walkthrough, read the user guide, then the requirements, then the function-pointer
 section of the implementation design.
 
-**Differences from the originals.** The copies were taken on 2026-12-20. Each copy adds a
+**Differences from the originals.** The notes in the table were copied on 2026-12-20. Each copy adds a
 provenance note under its title. Links into the Verus tree are relative to this folder.
 References to programs that the loan tests carry point to their copies in
 `source/rust_verify_test/tests/loans/fixtures/`. Other links into the measurement archive

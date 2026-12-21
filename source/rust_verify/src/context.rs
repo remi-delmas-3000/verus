@@ -68,6 +68,9 @@ pub struct ContextX<'tcx> {
     pub(crate) diagnostics: Rc<PendingDiagnostics>,
     pub(crate) no_vstd: bool,
     pub(crate) arch_word_bits: Option<vir::ast::ArchWordBits>,
+    /// Consulted lazily at an imported coercion. The metadata belongs to
+    /// the same crates supplied to the subsequent VIR merge.
+    pub(crate) loan_imports: Vec<vir::ast::Krate>,
     pub(crate) crate_name: CrateId,
     pub(crate) name_def_id_map: Rc<RefCell<HashMap<Path, DefId>>>,
     pub(crate) next_read_kind_id: AtomicU64,
@@ -193,6 +196,7 @@ impl<'tcx> ContextX<'tcx> {
             diagnostics: Rc::new(PendingDiagnostics(RefCell::new(Vec::new()))),
             no_vstd,
             arch_word_bits: None,
+            loan_imports: Vec::new(),
             crate_name,
             name_def_id_map: Rc::new(RefCell::new(HashMap::new())),
             next_read_kind_id: AtomicU64::new(0),

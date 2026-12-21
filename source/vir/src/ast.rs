@@ -1642,6 +1642,9 @@ pub struct AutoExtEqual {
 #[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
 pub enum LoanLifetime {
     Static,
+    /// A free region scoped to a particular coercion. The index identifies
+    /// the region across occurrences within the same pointer signature.
+    Captured(u32),
     Early(u32),
     Bound(u32, u32),
     Unrepresented,
@@ -1670,11 +1673,48 @@ impl LoanContainerTransfer {
     }
 }
 
+/// A projection is rooted in an input or the output of one particular
+/// signature. A nested callable enters a new de Bruijn scope. Siblings are
+/// distinguished by the complete path, even if their binder slots agree.
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
+pub enum LoanProjection {
+    Input(usize),
+    Output,
+    Pointee,
+    Field(usize),
+    Element,
+    TypeArgument(usize),
+    CallbackInput(usize),
+    CallbackOutput,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, Copy, PartialEq, Eq)]
+pub enum LoanVariance { Covariant, Contravariant, Invariant }
+
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
+pub struct LoanOccurrence {
+    pub region: LoanLifetime,
+    pub path: Vec<LoanProjection>,
+    pub variance: LoanVariance,
+    pub binder_depth: u32,
+}
+
+/// One independent outlives condition. Never use it as a result origin.
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
+pub struct LoanResidual {
+    pub provider_longer: LoanLifetime,
+    pub provider_shorter: LoanLifetime,
+    pub longer: LoanOccurrence,
+    pub shorter: LoanOccurrence,
+}
+
 /// Positions of lifetime-bearing components alongside the ordinary VIR type.
-#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone)]
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
 pub enum LoanType {
     Reference(LoanLifetime, bool, Arc<LoanType>),
-    RawPointer(Arc<LoanType>),
+    RawPointer { mutable: bool, pointee: Arc<LoanType> },
+    OwnedBox(Arc<LoanType>),
+    Callable { binders: Vec<u32>, inputs: Vec<LoanType>, output: Arc<LoanType> },
     Tuple(Vec<LoanType>),
     Elements(Arc<LoanType>),
     Adt(String, Vec<LoanType>),
@@ -1724,9 +1764,11 @@ pub struct StoredLoanField {
     pub referent_width: usize,
 }
 
-/// Identity of one non-thread-local immutable static in the linked crate graph.
+/// Identity of an immutable static, or the site of an anonymous promotion.
+/// Distinct promotion sites can denote the same immutable storage.
 #[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LoanStatic {
+    pub promoted: bool,
     pub crate_id: u64,
     pub item: u64,
     pub width: usize,
@@ -1794,8 +1836,14 @@ pub enum LoanParameterReturn {
 #[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
 pub enum ScalarLoanAccess {
     Shared,
+    /// A separately proved scalar activation. Its internal loan names are
+    /// private. All effects visible to its caller obey scalar_frame_post.
+    ScalarFrame { mutable: bool, statics: Arc<Vec<Arc<LoanStatic>>>, promoted: bool },
     /// A protected shared scalar parameter copied into the return place.
     SharedReturnCopy,
+    /// The selected protected parameter is copied to the return place.
+    /// All input extents come from the actual tags, including abstract T.
+    SharedProjection { inputs: Arc<Vec<usize>>, sites: usize, promoted: bool, mutable: bool },
     /// A scalar mutable argument reborrowed into the return place.
     MutableReturnArgument,
     /// A shared field reborrow followed by materializing the returned reference.
@@ -1806,7 +1854,7 @@ pub enum ScalarLoanAccess {
     /// (Rust parameter index, scalar width), then indices into this list
     /// describing the reads performed by the separately verified body.
     SharedParameters { inputs: Arc<Vec<(usize,usize)>>, reads: Arc<Vec<usize>> },
-    ParameterReturn { inputs: Arc<Vec<(usize, usize)>>, mutable: Arc<Vec<bool>>, path: Arc<LoanParameterReturn> },
+    ParameterReturn { inputs: Arc<Vec<(usize, usize)>>, mutable: Arc<Vec<bool>>, actions: Arc<Vec<LoanParameterAccess>>, path: Arc<LoanParameterReturn> },
     MutableCalls { actions: Arc<Vec<LoanNestedAction>> },
     MutableRead,
     MutableWrite,
@@ -1842,11 +1890,11 @@ impl ScalarLoanAccess {
     }
 
     pub fn is_shared(&self) -> bool {
-        matches!(self, Self::GenericArgumentReturn { mutable: false, .. } | Self::Shared | Self::SharedSlice | Self::SharedParameters { .. } | Self::SharedReturnCopy | Self::SharedReturnField { .. } | Self::SharedReturnChoice { .. } | Self::SharedReturnStored(_) | Self::SharedReturnStatic(_))
+        matches!(self, Self::GenericArgumentReturn { mutable: false, .. } | Self::Shared | Self::ScalarFrame { mutable: false, .. } | Self::SharedSlice | Self::SharedParameters { .. } | Self::SharedReturnCopy | Self::SharedProjection { mutable: false, .. } | Self::SharedReturnField { .. } | Self::SharedReturnChoice { .. } | Self::SharedReturnStored(_) | Self::SharedReturnStatic(_))
     }
 
     pub fn returns_reference(&self) -> bool {
-        matches!(self, Self::ParameterReturn { .. } | Self::GenericArgumentReturn { .. } | Self::SharedReturnCopy | Self::SharedReturnField { .. } | Self::SharedReturnChoice { .. } | Self::SharedReturnStored(_) | Self::MutableReturnField { .. } | Self::MutableReturnChoice { .. } | Self::MutableReturnArgument | Self::SharedReturnStatic(_))
+        matches!(self, Self::ParameterReturn { .. } | Self::GenericArgumentReturn { .. } | Self::SharedReturnCopy | Self::SharedProjection { .. } | Self::SharedReturnField { .. } | Self::SharedReturnChoice { .. } | Self::SharedReturnStored(_) | Self::MutableReturnField { .. } | Self::MutableReturnChoice { .. } | Self::MutableReturnArgument | Self::SharedReturnStatic(_))
     }
 }
 
@@ -1856,10 +1904,51 @@ pub enum LoanMonitorPreservation {
     Unspecified,
     Checked,
     TrustedExternal,
+    /// The verified body transfers its generic argument unchanged.
+    /// Only scalar and noncapturing function-pointer instances are covered.
+    ScalarIdentity,
+}
+
+/// A pointer's Rust kind survives independently of the representation of
+/// its referent. For example, a Box and a shared reference can have the
+/// same ordinary verification value and different ownership obligations.
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, Copy, PartialEq, Eq)]
+pub enum LoanPointerKind { Shared, Mutable, RawConst, RawMut, Boxed }
+
+/// A position in an argument or result. A field denotes a pointer slot,
+/// not bytes of the allocation designated by the pointer in that slot.
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
+pub struct LoanSlot {
+    pub path: Vec<LoanProjection>,
+    pub kind: LoanPointerKind,
+    pub width: Option<usize>,
+}
+
+/// One ordered relation for all of a value's pointer positions. Inputs
+/// with no result are still protected on entry when their kind requires it.
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, PartialEq, Eq)]
+pub struct LoanFlow {
+    pub inputs: Vec<LoanSlot>,
+    pub results: Vec<LoanSlot>,
+    pub sources: Vec<usize>,
+    pub sites: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone)]
+pub struct LoanCallableContract {
+    /// Indices with an explicit shared_callback requirement.
+    pub arguments: Vec<usize>,
+    pub result: bool,
+    pub preserves: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone)]
 pub struct LoanSignature {
+    /// Source clauses. Successful proof and trust status are separate.
+    pub callable: Option<Arc<LoanCallableContract>>,
+    /// Checked transfer of pointer leaves through by-value aggregates.
+    /// Rust values keep their normal type and executable representation.
+    pub pointer_flow: Option<Arc<LoanFlow>>,
     /// A tracked loan that the result must retain, independently of its physical origin.
     pub retained: Option<LoanDependency>,
     pub container_transfer: Option<LoanContainerTransfer>,
@@ -1886,6 +1975,8 @@ pub struct LoanSignature {
 pub type FunctionAttrs = Arc<FunctionAttrsX>;
 #[derive(Debug, Serialize, Deserialize, ToDebugSNode, Default, Clone)]
 pub struct FunctionAttrsX {
+    /// DefPathHash of an immutable static or a function that can return
+    /// an immutable promoted scalar from its sole return expression.
     pub loan_static_id: Option<(u64, u64)>,
     pub loan_signature: Option<Arc<LoanSignature>>,
     /// Inline spec function for SMT

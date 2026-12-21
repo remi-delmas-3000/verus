@@ -186,6 +186,14 @@ impl Names {
         model.call(s, self.operations().0, args)
     }
 
+    pub(super) fn loop_result(&self, s: &Span, model: &Model, mut args: Vec<Expr>) -> (Expr, Expr) {
+        if !matches!(&self.origin, OriginNames::Argument) {
+            return self.result(s, model, args);
+        }
+        self.extend(s, &mut args);
+        (model.call(s, "copy_return_tag", args.clone()), model.call(s, "checked_copy_exit", args))
+    }
+
     pub(super) fn result(&self, s: &Span, model: &Model, mut args: Vec<Expr>) -> (Expr, Expr) {
         if let OriginNames::MutablePaths { path, names, width } = &self.origin {
             let trace = path.select(&|offset, count| {
@@ -538,6 +546,21 @@ fn return_path(
                 || !matches!(&*field.typ, TypX::Int(_) | TypX::Bool)
             {
                 return None;
+            }
+            if let PlaceX::Temporary(constant) = &field.x
+                && matches!(&constant.x, ExprX::Const(Constant::Int(_) | Constant::Bool(_)))
+                && let Some((crate_id, item)) = f.x.attrs.loan_static_id
+                && let Some(width) = size(&field.typ) {
+                // The literal is the sole tail of a checked, non-generic
+                // scalar return path. The two actual shared borrows remain
+                // distinct from the transfer to the return place.
+                return Some(Plan {
+                    body: ReturnPath::Static { value: result.clone(), materialized: constant.span.clone(),
+                        reborrow: expr.span.clone() },
+                    access: ScalarLoanAccess::SharedReturnStatic(Arc::new(LoanStatic {
+                        promoted: true, crate_id, item, width,
+                    })),
+                });
             }
             if let PlaceX::Temporary(constant) = &field.x
                 && let ExprX::StaticVar(item) = &constant.x

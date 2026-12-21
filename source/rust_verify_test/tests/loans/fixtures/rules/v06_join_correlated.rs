@@ -17,7 +17,10 @@ fn read(c: bool) -> (v: u32) {
     let mut x = 1u32;
     let f: fn(&u32) -> &u32 = if c { first } else { second_static };
     let r = f(&x);
+    #[cfg(not(write_lender))]
     if !c { x = 2; }
+    #[cfg(write_lender)]
+    if c { x = 2; }
     *r
 }
 

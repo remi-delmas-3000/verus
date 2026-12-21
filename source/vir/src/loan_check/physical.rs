@@ -10,6 +10,14 @@ mod parameter_loop;
 mod nested_mut;
 mod record_effect;
 mod shared_group;
+mod projection;
+mod flow;
+pub(super) use flow::check_model as check_transfer_model;
+mod scalar_frame;
+
+pub(super) fn has_projection_signature(f: &Function) -> bool {
+    projection::projection_signature(f).is_some() || flow::signature(f).is_some()
+}
 mod parameter_return;
 mod slice_effect;
 pub(super) use shared_group::signature as shared_group_signature;
@@ -23,7 +31,12 @@ fn handle_shape(e: &Expr, handles: &std::collections::BTreeSet<VarIdent>) -> boo
         ExprX::UnaryOpr(UnaryOpr::ToDyn(..), inner) => matches!(&inner.x, ExprX::ExecFnByName(_)),
         ExprX::ReadPlace(p, _) => matches!(&p.x, PlaceX::Local(v) if handles.contains(v))
             || matches!(&p.x, PlaceX::Temporary(t) if handle_shape(t, handles)),
-        ExprX::Block(stmts, Some(tail)) => stmts.is_empty() && handle_shape(tail, handles),
+        ExprX::Block(_, Some(tail)) => handle_shape(tail, handles),
+        ExprX::Match(p, arms, _) if matches!(&p.x, PlaceX::Local(_))
+            && matches!(&*p.typ, TypX::Bool | TypX::Int(_)) =>
+            arms.iter().all(|a| matches!(&a.x.pattern.x, PatternX::Wildcard)
+                || matches!(&a.x.pattern.x, PatternX::Expr(v) if matches!(v.x, ExprX::Const(_))))
+            && arms.iter().all(|a| handle_shape(&a.x.body, handles)) ,
         ExprX::If(_, y, Some(n)) => handle_shape(y, handles) && handle_shape(n, handles),
         _ => false,
     }
@@ -38,6 +51,7 @@ pub(super) struct Model {
     pub(super) spatial_posts: HashMap<Fun, public_spans::Contract>,
     operations: HashMap<String, (Fun, Typ)>,
     pub(super) effects: HashMap<Fun, ScalarLoanEffect>,
+    pub(super) pointer_flows: HashMap<Fun, Arc<LoanFlow>>,
     /// A lowered obligation-free pointer call to its complete target set; the
     /// call's effects are the targets' own proved effects (requirement 9).
     pub(super) effect_aliases: HashMap<Fun, Vec<Fun>>,
@@ -54,6 +68,10 @@ pub(super) struct Model {
     pub(super) interface_calls: HashMap<Fun, usize>,
     scalar_functions: HashSet<Fun>,
     pub(super) preserving: HashSet<Fun>,
+    /// Checked only at scalar or noncapturing function-pointer instantiations.
+    pub(super) value_identities: HashSet<Fun>,
+    handle_records: HashSet<Dt>,
+    pub(super) getters: HashMap<Fun, bool>,
     value_functions: HashSet<Fun>,
     statics: HashMap<Fun, Arc<LoanStatic>>,
     frozen_layouts: HashMap<Dt, Arc<LoanLayout>>,
@@ -71,11 +89,12 @@ impl Model {
 
     pub(super) fn new(krate: &Krate, frozen_layouts: HashMap<Dt, Arc<LoanLayout>>) -> Self {
         let module = model_module();
+        let transfer = crate::path!(CrateId::Vstd => "loans", "transfer");
         let operations = krate
             .functions
             .iter()
             .filter_map(|f| {
-                if f.x.owning_module.as_ref() != Some(&module) {
+                if f.x.owning_module.as_ref() != Some(&module) && f.x.owning_module.as_ref() != Some(&transfer) {
                     return None;
                 }
                 let Segment::V(name, 0) = f.x.name.path.segments.last()? else {
@@ -97,12 +116,20 @@ impl Model {
                         .as_ref()?
                         .scalar_loan_effect
                         .as_ref()?;
+                if let ScalarLoanAccess::ScalarFrame { mutable, .. } = &effect.access
+                    && !scalar_frame::fits(f, effect.parameter, effect.width, *mutable) { return None; }
+                if let ScalarLoanAccess::SharedProjection { inputs, sites, mutable, .. } = &effect.access
+                    && (*sites == 0 || projection::projection_signature(f).as_ref() != Some(inputs.as_ref())
+                        || *mutable != matches!(&*f.x.outer_ret.x.typ, TypX::MutRef(_))
+                        || !projection::valid_origin(f, effect.parameter)
+                        || effect.width != 0) { return None; }
                 if let ScalarLoanAccess::GenericArgumentReturn { type_parameter, mutable } = effect.access
                     && generic_reference_parameter(f) != Some((effect.parameter, type_parameter, mutable)) { return None; }
-                if let ScalarLoanAccess::ParameterReturn { inputs, mutable, path } = &effect.access {
+                if let ScalarLoanAccess::ParameterReturn { inputs, mutable, actions, path } = &effect.access {
                     if shared_group_signature(f).as_deref() != Some(inputs.as_slice())
                         || &shared_group::mutable_mask(f, inputs) != mutable.as_ref()
                         || inputs.first() != Some(&(effect.parameter, effect.width))
+                        || !shared_group::valid_actions(f, mutable, actions)
                         || !parameter_return::fits(f, inputs, path) { return None; }
                 } else if matches!(&*f.x.outer_ret.x.typ, TypX::MutRef(_))
                     && matches!(effect.access, ScalarLoanAccess::MixedParameters { .. } | ScalarLoanAccess::SharedParameters { .. }) {
@@ -117,8 +144,7 @@ impl Model {
                         (inputs.len() == 1 && actions.iter().all(|a| a.when.is_empty())) ||
                         &shared_group::mutable_mask(f,inputs) != mutable.as_ref() ||
                         (!mutable.iter().any(|m| *m) && actions.iter().all(|a|a.when.is_empty())) ||
-                        actions.iter().flat_map(|a| &a.when).any(|(i,_)| f.x.params.get(*i).is_none_or(|p| !matches!(&*p.x.typ,TypX::Bool))) ||
-                        actions.iter().any(|a| mutable.get(a.input).is_none_or(|m| a.write && !m))) {
+                        !shared_group::valid_actions(f, mutable, actions)) {
                     return None;
                 }
                 if !effect.access.return_layouts().is_empty() {
@@ -212,21 +238,36 @@ impl Model {
         let statics = krate.functions.iter().filter_map(|f| {
             let (crate_id, item) = f.x.attrs.loan_static_id?;
             let width = size(&f.x.outer_ret.x.typ)?;
-            Some((f.x.name.clone(), Arc::new(LoanStatic { crate_id, item, width })))
+            Some((f.x.name.clone(), Arc::new(LoanStatic { promoted: false, crate_id, item, width })))
         }).collect();
         let mut model = Self { spatial_posts: HashMap::new(),
             statics,
             public_bool_fields,
             stored_records,
             operations,
+            pointer_flows: krate.functions.iter().filter_map(|f| {
+                let flow = f.x.attrs.loan_signature.as_ref()?.pointer_flow.as_ref()?;
+                flow::fits(f, flow).then(|| (f.x.name.clone(), flow.clone()))
+            }).collect(),
             effects,
             effect_aliases: HashMap::new(),
             interface_calls: HashMap::new(),
             control: false,
             scalar_functions: HashSet::new(),
+            getters: krate.functions.iter().filter(|f| returns_pointer(f) && value_signature(f))
+                .map(|f| (f.x.name.clone(), f.x.attrs.is_external_body)).collect(),
+            handle_records: krate.datatypes.iter().filter(|d| {
+                d.x.proxy.is_none() && d.x.typ_params.is_empty() && !d.x.destructor
+                    && d.x.variants.iter().all(|v| v.fields.iter().all(|f|
+                        matches!(&*f.a.0, TypX::Int(_) | TypX::Bool) || is_function_handle(&f.a.0)))
+            }).map(|d| d.x.name.clone()).collect(),
+            value_identities: krate.functions.iter().filter(|f| identity_signature(f)
+                && f.x.attrs.loan_signature.as_ref().is_some_and(|s|
+                    s.monitor_preservation == LoanMonitorPreservation::ScalarIdentity))
+                .map(|f| f.x.name.clone()).collect(),
             preserving: krate.functions.iter().filter(|f| value_signature(f)
                 && f.x.attrs.loan_signature.as_ref().is_some_and(|s|
-                    s.monitor_preservation != LoanMonitorPreservation::Unspecified))
+                    matches!(s.monitor_preservation, LoanMonitorPreservation::Checked | LoanMonitorPreservation::TrustedExternal)))
                 .map(|f| f.x.name.clone()).collect(),
             value_functions: krate.functions.iter().filter(|f| value_signature(f))
                 .map(|f| f.x.name.clone()).collect(),
@@ -234,7 +275,7 @@ impl Model {
             unpadded,
             frozen_layouts,
         };
-        model.scalar_functions = krate.functions.iter().filter(|f| model.scalar_parameter(f).is_some() || shared_group_signature(f).is_some())
+        model.scalar_functions = krate.functions.iter().filter(|f| model.scalar_parameter(f).is_some() || shared_group_signature(f).is_some() || projection::projection_signature(f).is_some())
             .map(|f| f.x.name.clone()).collect();
         model
     }
@@ -275,74 +316,29 @@ impl Model {
         self.pointer_interface(&params[0], ret)
     }
 
-    /// The refinement obligation of a conversion of a target with the proved
-    /// effect `effect` to a pointer type with the callback interface of
-    /// `width` bytes (requirement 6): for every incoming monitor, argument tag
-    /// and name, the interface entry implies the target's entry, and the
-    /// target's outcome satisfies the interface outcome. A static target also
-    /// assumes `static_world` for its own static: immutable statics are
-    /// initialized before any call and are never written or protected (a
-    /// trusted semantic fact, the same one that frames model by allocating
-    /// their statics at entry). None when the effect is not a shared return of
-    /// the one argument at this width.
+    /// Instantiate vstd::loans::shared_callback_refinement_sound. Its
+    /// arbitrary watch and argument witnesses are quantified in the model
+    /// proof. This conversion must still prove the concrete premises.
     pub(super) fn interface_refinement(
         &self, s: &Span, effect: &ScalarLoanEffect, width: usize,
-    ) -> Option<(Vec<Stmt>, Expr)> {
-        let mut effect = effect.clone();
-        if let ScalarLoanAccess::GenericArgumentReturn { mutable: false, .. } = effect.access {
-            effect.access = ScalarLoanAccess::SharedReturnCopy;
-            effect.width = width;
-        }
-        if effect.parameter != 0 || effect.width != width
-            || !matches!(effect.access, ScalarLoanAccess::SharedReturnCopy | ScalarLoanAccess::SharedReturnStatic(_))
-        {
-            return None;
-        }
-        let mut decls = Vec::new();
-        let mut arbitrary = |name: &str, typ: &Typ| {
-            let id = VarIdent(Arc::new(format!("loan_refine_{name}%")), VarIdentDisambiguate::AirLocal);
-            decls.push(uninitialized_spec(s, id.clone(), typ));
-            var(s, &id, typ)
-        };
-        let loan = self.operations["ln"].1.clone();
-        let m = arbitrary("state", &self.operations["initial_state"].1);
-        let p = arbitrary("parent", &self.operations["owner"].1);
-        let a = arbitrary("argument", &loan);
-        let first = arbitrary("first", &loan);
-        let second = arbitrary("second", &loan);
-        let result = arbitrary("result", &loan);
-        let w = integer(s, width);
-        let pre_c = self.call(s, "shared_callback_entry", vec![
-            m.clone(), p.clone(), a.clone(), w.clone(), first.clone(), second.clone(), result.clone(),
-        ]);
-        let names = shared_return::Names::new(s, self, &effect.access, |_| None, None, |label| match label {
-            "loan_static_constant%" => first.clone(),
-            "loan_static_reborrow%" => second.clone(),
-            _ => result.clone(),
-        })?;
-        let pre_k = names.entry(s, self, vec![m.clone(), p.clone(), a.clone(), w.clone()], width);
-        let (tag_k, exit_k) = names.result(s, self, vec![m.clone(), p.clone(), a.clone()]);
-        // The witness of the interface's outcome existential: the target's
-        // own case of `shared_callback_choice`.
-        let (returned, root) = match &effect.access {
+    ) -> Option<Expr> {
+        if effect.parameter != 0 { return None; }
+        let (required, root, result_width, returned) = match &effect.access {
             ScalarLoanAccess::SharedReturnStatic(global) => {
-                (crate::ast_util::mk_bool(s, false), self.static_name(s, global))
+                (effect.width, self.static_name(s, global), global.width, false)
             }
-            _ => (crate::ast_util::mk_bool(s, true), result.clone()),
+            ScalarLoanAccess::SharedReturnCopy | ScalarLoanAccess::GenericArgumentReturn { mutable: false, .. } => {
+                let required = if matches!(&effect.access, ScalarLoanAccess::SharedReturnCopy) { effect.width } else { width };
+                // An input projection has no static. The root argument of
+                // the lemma is unused on this branch.
+                let unused = self.call(s, "ln", vec![integer(s, 0), integer(s, 0), integer(s, 0)]);
+                (required, unused, required, true)
+            }
+            _ => return None,
         };
-        let mut outcome = vec![m.clone(), p.clone(), a.clone(), w.clone(), first, second, result];
-        outcome.extend([returned.clone(), root.clone()]);
-        let choice = self.call(s, "shared_callback_choice", vec![m.clone(), root, w.clone(), returned]);
-        let tag_c = self.call(s, "shared_callback_tag", outcome.clone());
-        let exit_c = self.call(s, "shared_callback_exit", outcome);
-        let mut premise = pre_c;
-        if let ScalarLoanAccess::SharedReturnStatic(global) = &effect.access {
-            let world = self.call(s, "static_world", vec![m, self.static_name(s, global), integer(s, global.width)]);
-            premise = premise.new_x(ExprX::Logical(LogicalOp::And, premise.clone(), world));
-        }
-        let and = |x: Expr, y: Expr| x.new_x(ExprX::Logical(LogicalOp::And, x.clone(), y));
-        let goal = and(and(and(pre_k, choice), mk_eq(s, &tag_k, &tag_c)), mk_eq(s, &exit_k, &exit_c));
-        Some((decls, mk_implies(s, &premise, &goal)))
+        Some(self.call(s, "shared_callback_refinement", vec![
+            integer(s, width), integer(s, required), mk_bool(s, returned), root, integer(s, result_width),
+        ]))
     }
 
     /// The proved effects a call to `fun` can have: its own effect, or, for a
@@ -356,34 +352,6 @@ impl Model {
             }
             None => self.effects.get(fun).map(|e| vec![e]).ok_or_else(|| fun.clone()),
         }
-    }
-
-    /// Rule FP, checker B: the physical effect of a call through a function
-    /// pointer whose mapped condition makes the result derive from argument `i`.
-    /// It is the effect of a generic identity on that argument
-    /// (`GenericArgumentReturn` at the instantiated pointee): the result is a
-    /// reborrow of argument `i`, so each later use of the result is checked
-    /// against the argument's Tree Borrows tag. Only a result whose pointee is
-    /// the argument's pointee and a plain value has this effect.
-    pub(super) fn pointer_call_effect(&self, i: usize, result: &Typ, arg: &Typ) -> Option<ScalarLoanEffect> {
-        let (mutable, pointee) = match &**result {
-            TypX::Decorate(TypDecoration::Ref, _, t) => (false, t),
-            TypX::MutRef(t) => (true, t),
-            _ => return None,
-        };
-        let argument = match (&**arg, mutable) {
-            (TypX::Decorate(TypDecoration::Ref, _, t), false) | (TypX::MutRef(t), true) => t,
-            _ => return None,
-        };
-        if !crate::ast_util::types_equal(pointee, argument)
-            || !self.plain_value(pointee) || !borrowable_range(pointee, &self.unpadded) {
-            return None;
-        }
-        Some(ScalarLoanEffect {
-            parameter: i,
-            width: self.width(pointee)?,
-            access: if mutable { ScalarLoanAccess::MutableReturnArgument } else { ScalarLoanAccess::SharedReturnCopy },
-        })
     }
 
     fn width(&self, typ: &Typ) -> Option<usize> {
@@ -585,9 +553,11 @@ impl Model {
         use crate::ast_util::{const_int_from_i128, const_int_from_u128, int_typ};
         let site = (u128::from(global.crate_id) << 64) | u128::from(global.item);
         let value = |constant| SpannedTyped::new(s, &int_typ(), ExprX::Const(constant));
-        self.call(s, "ln", vec![
-            value(const_int_from_u128(site)), value(const_int_from_i128(-1)), integer(s, 2),
-        ])
+        let site = value(const_int_from_u128(site));
+        // A compiler may share immutable promotion storage. Neither value
+        // equality nor a different DefPathHash implies a physical alias fact.
+        let site = if global.promoted { self.call(s, "promotion_storage", vec![site]) } else { site };
+        self.call(s, "ln", vec![site, value(const_int_from_i128(-1)), integer(s, 2)])
     }
 
     fn entry_condition(
@@ -655,7 +625,7 @@ struct LocalLoopFrame {
 
 struct LiveOwner {
     id: VarIdent,
-    width: usize,
+    width: Expr,
     allocation_site: usize,
 }
 
@@ -676,6 +646,11 @@ struct Frame<'a> {
     initialized_refs: BTreeSet<VarIdent>,
     /// Function-pointer bindings (rule FP); they designate no storage.
     function_handles: BTreeSet<VarIdent>,
+    // A unique ghost discriminant per provider, transferred through
+    // immutable copies and assigned in the same arm as its handle.
+    handle_selectors: HashMap<VarIdent, Expr>,
+    handle_holders: HashSet<VarIdent>,
+    target_indices: HashMap<Fun, usize>,
     // References obtained from a known, live local place since the last
     // operation that could invalidate one. Used only to propose checked
     // invariants on loops that only read through tags.
@@ -776,7 +751,8 @@ impl Frame<'_> {
         }
         let site = self.next_site;
         self.next_site += 1;
-        if let Some(key) = self.input.as_ref().and_then(|i| i.frame_key.as_ref()) {
+        if let Some(key) = self.input.as_ref().and_then(|i| i.frame_key.as_ref())
+            .or_else(|| self.shared_group.as_ref()?.private.as_ref().map(|(_, key)| key)) {
             return self.model.call(s, "ln", vec![integer(s, site), key.clone(), integer(s, 1)]);
         }
         let serial = if let Some(frame) = &self.loop_frame {
@@ -837,14 +813,19 @@ impl Frame<'_> {
     }
 
     fn allocate(&mut self, s: &Span, local: &VarIdent, typ: &Typ) -> Option<Vec<Stmt>> {
-        let width = self.model.width(typ)?;
+        let width = if self.function_handles.contains(local) && is_function_handle(typ) {
+            self.model.operations.get("thin_pointer_bytes")?;
+            self.model.call(s, "thin_pointer_bytes", vec![])
+        } else {
+            integer(s, self.model.width(typ)?)
+        };
         let mut stmts = Vec::new();
         let site = self.next_site;
         let name = self.name(s, &mut stmts);
         let m = self.state(s);
         let tag = self
             .model
-            .call(s, "owner", vec![m.clone(), name.clone(), integer(s, width)]);
+            .call(s, "owner", vec![m.clone(), name.clone(), width.clone()]);
         let args = vec![m, name];
         stmts.push(bind(s, tag_name(local), tag, Mode::Spec));
         stmts.extend(self.transition(
@@ -965,17 +946,28 @@ impl Frame<'_> {
         // A copy of a plain, padding-free record touches the entire projected
         // range. Padding and values with embedded references need their own rule.
         if record_access(&p.typ) && !self.model.copy_record(&p.typ) {
-            return None;
+            // Replacing a whole record needs no Copy implementation. Require
+            // a confirmed layout without padding, embedded loans or Drop.
+            if !write || !self.model.plain_value(&p.typ) || !borrowable_range(&p.typ, &self.model.unpadded) {
+                return None;
+            }
         }
         let s = &p.span;
         let args = vec![self.state(s), tag, mk_bool(s, write)];
         let mut checks = self.check_indices(p)?;
         checks.extend(self.load_stored_slot(p)?);
         self.check_dereference(p, &mut checks);
+        let checked_read = !write && (self.shared_group.as_ref().is_some_and(|g| g.private.is_some())
+            || self.input.as_ref().is_some_and(|p| p.frame_key.is_some()));
+        let post = if checked_read {
+            self.model.call(s, "checked_frozen_read", args[..2].to_vec())
+        } else {
+            self.model.call(s, "after_access", args.clone())
+        };
         checks.extend(self.transition(
             s,
-            self.model.call(s, "access_ok", args.clone()),
-            self.model.call(s, "after_access", args),
+            self.model.call(s, "access_ok", args),
+            post,
             if write { "write" } else { "read" },
         ));
         Some(checks)
@@ -1054,7 +1046,9 @@ impl Frame<'_> {
         let sized_slice_element = matches!(&*p.typ, TypX::Primitive(Primitive::Slice, elems)
             if matches!(elems.as_slice(), [element] if size(element).is_some()))
             && matches!(&p.x, PlaceX::DerefMut(_) | PlaceX::DerefValue(ValueDeref::Shared, _, _));
-        if !sized_slice_element && !borrowable_range(&p.typ, &self.model.unpadded)
+        let handle_slot = !mutable && is_function_handle(&p.typ)
+            && matches!(&p.x, PlaceX::Local(v) if self.function_handles.contains(v));
+        if !sized_slice_element && !handle_slot && !borrowable_range(&p.typ, &self.model.unpadded)
             && !stored_record && (mutable || !plain_storage(&p.typ, &self.model.layouts)) {
             return None;
         }
@@ -1104,6 +1098,21 @@ impl Frame<'_> {
 
     fn retag_named(&mut self, s: &Span, parent: Expr, dest: &VarIdent, name: Expr, mutable: bool, out: &mut Vec<Stmt>) {
         let m = self.state(s);
+        if !mutable && (self.shared_group.as_ref().is_some_and(|g| g.private.is_some())
+            || self.input.as_ref().is_some_and(|p| p.frame_key.is_some())
+            || self.loop_frame.is_some()) {
+            let tag = self.model.call(s, "child", vec![m.clone(), parent.clone(), name.clone()]);
+            out.push(bind(s, tag_name(dest), tag, Mode::Spec));
+            let mut args = vec![m, parent, name];
+            let ok = self.model.call(s, "read_borrow_ok", args.clone());
+            args.extend([mk_bool(s, false), mk_bool(s, false)]);
+            let op = if self.shared_group.as_ref().is_some_and(|g| g.private.is_some()) {
+                "checked_shared_step"
+            } else { "checked_read_borrow" };
+            out.extend(self.transition(s, ok, self.model.call(s, op, args), "shared borrow"));
+            self.tags.insert(dest.clone());
+            return;
+        }
         let perm = self.model.call(
             s,
             "init_perm",
@@ -1138,16 +1147,70 @@ impl Frame<'_> {
         self.tags.insert(dest.clone());
     }
 
+    /// Evaluate an expression that chooses a reference. Both the value
+    /// and its tag travel through the very same branch. In particular, the
+    /// guard is evaluated once, before any borrow in the selected arm.
+    fn reference_arm(&mut self, e: &Expr, slot: &VarIdent) -> Option<Expr> {
+        match &e.x {
+            ExprX::Block(stmts, Some(tail)) if stmts.is_empty() => {
+                let value = self.reference_arm(tail, slot)?;
+                Some(e.new_x(ExprX::Block(stmts.clone(), Some(value))))
+            }
+            ExprX::If(test, yes, Some(no)) => {
+                let test = self.expr(test)?;
+                let initial = self.initialized_refs.clone();
+                let origins = self.readable_origins.clone();
+                let yes = self.reference_arm(yes, slot)?;
+                let yes_init = std::mem::replace(&mut self.initialized_refs, initial);
+                let yes_origins = std::mem::replace(&mut self.readable_origins, origins);
+                let no = self.reference_arm(no, slot)?;
+                self.initialized_refs.retain(|v| yes_init.contains(v));
+                self.readable_origins.retain(|v, p| yes_origins.get(v).is_some_and(|q| Arc::ptr_eq(p, q)));
+                Some(e.new_x(ExprX::If(test, yes, Some(no))))
+            }
+            _ => {
+                let value = self.temp("loan_arm_result%");
+                let (mut setup, init) = self.reference_initializer(&PlaceX::spec_temporary(e.clone()), &value)?;
+                let PlaceX::Temporary(rhs) = &init.x else { return None };
+                let result = var(&e.span, &value, &rhs.typ);
+                setup.push(bind(&e.span, value.clone(), rhs.clone(), Mode::Exec));
+                setup.push(assign_local(&e.span, slot.clone(), self.tag(&e.span, &value)?));
+                Some(mk_block(&e.span, setup, Some(result)))
+            }
+        }
+    }
+
     /// A call computes both the actual Rust value and the tag it delivers.
     /// Keep its evaluation in the initializer so the call is executed once.
     fn reference_initializer(&mut self, init: &Place, id: &VarIdent) -> Option<(Vec<Stmt>, Place)> {
+        // Rust can insert a reborrow around a block, e.g. the else arm of
+        // a reference-valued `if`. A block without statements changes no
+        // local scope, so instrument its tail and retain the original node.
+        if let PlaceX::Temporary(e) = &init.x
+            && let ExprX::Block(stmts, Some(tail)) = &e.x
+            && stmts.is_empty() {
+            let (setup, place) = self.reference_initializer(&PlaceX::spec_temporary(tail.clone()), id)?;
+            let PlaceX::Temporary(tail) = &place.x else { return None; };
+            let block = e.new_x(ExprX::Block(stmts.clone(), Some(tail.clone())));
+            return Some((setup, init.new_x(PlaceX::Temporary(block))));
+        }
+        if let PlaceX::Temporary(e) = &init.x
+            && matches!(&e.x, ExprX::If(_, _, Some(_)))
+            && matches!(&*e.typ, TypX::Decorate(TypDecoration::Ref, ..)) {
+            let slot = tag_name(id);
+            let decl = uninitialized_spec(&e.span, slot.clone(), &self.model.operations["owner"].1);
+            let value = self.reference_arm(e, &slot)?;
+            self.tags.insert(id.clone());
+            return Some((vec![decl], init.new_x(PlaceX::Temporary(value))));
+        }
         if let PlaceX::Temporary(value) = &init.x
             && let ExprX::ReadPlace(place, k) = &value.x
             && matches!(self.info.read_kind_finals.get(&k.id), Some(ReadKind::ImmutBor))
             && let PlaceX::DerefValue(ValueDeref::Shared, pointee, base) = &place.x
             && let PlaceX::Temporary(inner) = &base.x
-            && matches!(&inner.x, ExprX::Call { target: CallTarget::Fun(CallTargetKind::Static, _, _, _, a), .. }
-                        if !a.array_to_slice_coercion) {
+            && (matches!(&inner.x, ExprX::Call { target: CallTarget::Fun(CallTargetKind::Static, _, _, _, a), .. }
+                        if !a.array_to_slice_coercion) || matches!(inner.x, ExprX::If(_, _, Some(_)))
+                        || matches!(&inner.x, ExprX::Block(stmts, Some(_)) if stmts.is_empty())) {
             // Assignment can reborrow the delivered value. Preserve the call
             // inside its evaluated operand and derive from that operand's tag.
             let operand = self.temp("loan_ref_operand_value%");
@@ -1257,6 +1320,51 @@ impl Frame<'_> {
                         Mode::Spec,
                     ));
                 }
+                // Resolution inference uses a private place for a
+                // discarded mutable result. Preserve its future and the
+                // accompanying resolution check.
+                StmtX::Decl { pattern, mode: None, init: None, els: None, .. }
+                    if let PatternX::Var(b) = &pattern.x
+                        && matches!(b.name.1, VarIdentDisambiguate::ResInfTemp(_))
+                        && matches!(&*b.typ, TypX::MutRef(_)) =>
+                {
+                    out.push(st.clone());
+                }
+                StmtX::Decl { pattern, mode: mode @ Some((Mode::Exec, _)), init: Some(p), els: None, assert_irrefutable }
+                    if matches!(pattern.x, PatternX::Wildcard)
+                        && let PlaceX::WithExpr(setup, result) = &p.x
+                        && let PlaceX::Local(tmp) = &result.x
+                        && matches!(tmp.1, VarIdentDisambiguate::ResInfTemp(_))
+                        && let ExprX::Block(steps, None) = &setup.x
+                        && let [init, resolution] = steps.as_slice()
+                        && let StmtX::Expr(assign) = &init.x
+                        && let ExprX::Assign { place, rhs, op: None, .. } = &assign.x
+                        && matches!(&place.x, PlaceX::Local(dst) if dst == tmp)
+                        && matches!(&rhs.x, ExprX::Call { .. })
+                        && matches!(&resolution.x, StmtX::Expr(check) if proof_observation(check)) =>
+                {
+                    let mut checked = assign.clone();
+                    let ExprX::Assign { rhs: value, .. } = &mut Arc::make_mut(&mut checked).x else { unreachable!() };
+                    *value = self.expr(rhs)?;
+                    let new_setup = mk_block(&setup.span, vec![stmt(checked), resolution.clone()], None);
+                    out.push(st.new_x(StmtX::Decl {
+                        pattern: pattern.clone(), mode: *mode, els: None, assert_irrefutable: *assert_irrefutable,
+                        init: Some(p.new_x(PlaceX::WithExpr(new_setup, result.clone()))),
+                    }));
+                }
+                // Discarding the value still evaluates the entire invocation,
+                // including the provider precondition and delivery retag.
+                StmtX::Decl { pattern, mode: mode @ Some((Mode::Exec, _)), init: Some(p), els: None, assert_irrefutable }
+                    if matches!(pattern.x, PatternX::Wildcard)
+                        && let PlaceX::Temporary(value) = &p.x
+                        && matches!(value.x, ExprX::Call { .. }) =>
+                {
+                    let value = self.expr(value)?;
+                    out.push(st.new_x(StmtX::Decl {
+                        pattern: pattern.clone(), mode: *mode, init: Some(p.new_x(PlaceX::Temporary(value))),
+                        els: None, assert_irrefutable: *assert_irrefutable,
+                    }));
+                }
                 // A function pointer (`&dyn Fn` in VIR) bound to a named item or
                 // copied from such a binding designates no storage (rule FP).
                 StmtX::Decl { pattern, mode: Some((Mode::Exec, _)), init: Some(p), els: None, .. }
@@ -1269,8 +1377,24 @@ impl Frame<'_> {
                             _ => false,
                         } =>
                 {
+                    let selected = match &p.x {
+                        PlaceX::Temporary(value) => {
+                            let (fun, _) = super::returned_dependency::coerced_fn_item(value)?;
+                            self.target_index(&p.span, fun)
+                        }
+                        PlaceX::Local(v) => self.handle_selectors.get(v)?.clone(),
+                        _ => return None,
+                    };
+                    // Snapshot the selector at copy time. The source can be
+                    // reassigned afterwards, independently of the copy.
+                    let slot = self.temp("loan_handle_copy%");
+                    self.handle_selectors.insert(b.name.clone(), var(&p.span, &slot, &selected.typ));
+                    out.push(bind(&p.span, slot, selected, Mode::Spec));
                     self.function_handles.insert(b.name.clone());
                     out.push(st.clone());
+                    if self.owners.contains(&b.name) {
+                        out.extend(self.allocate(&pattern.span, &b.name, &b.typ)?);
+                    }
                 }
                 // A conditional selecting between function handles (a join,
                 // requirement 9): only its condition is evaluated against
@@ -1286,7 +1410,12 @@ impl Frame<'_> {
                         && let PlaceX::Temporary(v) = &p.x
                         && handle_shape(v, &self.function_handles) =>
                 {
-                    let value = self.handle_value(v)?;
+                    let slot = self.temp("loan_handle_selector%");
+                    let ty = crate::ast_util::int_typ();
+                    out.push(uninitialized_spec(&v.span, slot.clone(), &ty));
+                    let value = self.handle_value(v, &slot)?;
+                    self.handle_selectors.insert(b.name.clone(), var(&v.span, &slot, &ty));
+                    if self.owners.contains(&b.name) { return None; }
                     self.function_handles.insert(b.name.clone());
                     out.push(st.new_x(StmtX::Decl {
                         pattern: pattern.clone(),
@@ -1303,7 +1432,41 @@ impl Frame<'_> {
                     els: None,
                     assert_irrefutable,
                 } if let PatternX::Var(b) = &pattern.x => {
-                    if is_borrowed_resource_type(&b.typ) {
+                    if let PlaceX::Temporary(v) = &p.x
+                        && let ExprX::Ctor(dt, variant, fields, None) = &v.x
+                        && b.user_mut != Some(true) && matches!(&b.by_ref, ByRef::No)
+                        && !self.owners.contains(&b.name)
+                        && (matches!(dt, Dt::Tuple(_)) || self.model.handle_records.contains(dt))
+                        && fields.iter().any(|f| is_function_handle(&f.a.typ))
+                        && fields.iter().all(|f| matches!(&*f.a.typ, TypX::Bool | TypX::Int(_))
+                            || (is_function_handle(&f.a.typ) && handle_shape(&f.a, &self.function_handles)))
+                    {
+                        // No addresses of these fields escape. Each noncapturing
+                        // item still owes refinement when stored. At a subsequent
+                        // load the consumer sees only the advertised interface.
+                        let checked = fields.iter().map(|f| Some(f.new_a(self.expr(&f.a)?)))
+                            .collect::<Option<Vec<_>>>()?;
+                        let value = v.new_x(ExprX::Ctor(dt.clone(), variant.clone(), Arc::new(checked), None));
+                        self.handle_holders.insert(b.name.clone());
+                        out.push(st.new_x(StmtX::Decl {
+                            pattern: pattern.clone(), mode: *mode,
+                            init: Some(p.new_x(PlaceX::Temporary(value))),
+                            els: None, assert_irrefutable: *assert_irrefutable,
+                        }));
+                    } else if is_function_handle(&b.typ) && let PlaceX::Temporary(v) = &p.x
+                        && matches!(&v.x, ExprX::Call { .. })
+                    {
+                        // A checked getter's value is opaque at the call site.
+                        // Never infer a concrete provider from its signature.
+                        let value = self.expr(v)?;
+                        if self.owners.contains(&b.name) { return None; }
+                        self.function_handles.insert(b.name.clone());
+                        out.push(st.new_x(StmtX::Decl {
+                            pattern: pattern.clone(), mode: *mode,
+                            init: Some(p.new_x(PlaceX::Temporary(value))),
+                            els: None, assert_irrefutable: *assert_irrefutable,
+                        }));
+                    } else if is_borrowed_resource_type(&b.typ) {
                         let (setup, init) = self.reference_initializer(p, &b.name)?;
                         out.extend(setup);
                         self.initialized_refs.insert(b.name.clone());
@@ -1388,6 +1551,39 @@ impl Frame<'_> {
         post_args: &Option<Expr>,
         delivered_slot: Option<&VarIdent>,
     ) -> Option<Expr> {
+        let fun = super::retained::resolved_callee(target)?;
+        if self.model.interface_calls.contains_key(fun) || self.model.effect_aliases.contains_key(fun) {
+            let (callee, fields) = args.split_last()?;
+            let args = Arc::new(fields.to_vec());
+            if let Some(v) = super::fn_pointer::callee_local(callee) {
+                let selector = self.handle_selectors.get(v).cloned();
+                return self.evaluated_call(e, target, &args, post_args, delivered_slot, selector);
+            }
+            if !handle_shape(callee, &self.function_handles) { return None; }
+            let id = super::fn_pointer::callee_temp(&e.span);
+            let slot = self.temp("loan_inline_selector%");
+            let ty = crate::ast_util::int_typ();
+            let selected = var(&callee.span, &slot, &ty);
+            let value = self.handle_value(callee, &slot)?;
+            let before = vec![
+                uninitialized_spec(&callee.span, slot, &ty),
+                bind(&callee.span, id, value, Mode::Exec),
+            ];
+            let invocation = self.evaluated_call(e, target, &args, post_args, delivered_slot, Some(selected))?;
+            return Some(mk_block(&e.span, before, Some(invocation)));
+        }
+        self.evaluated_call(e, target, args, post_args, delivered_slot, None)
+    }
+
+    fn evaluated_call(
+        &mut self,
+        e: &Expr,
+        target: &CallTarget,
+        args: &Exprs,
+        post_args: &Option<Expr>,
+        delivered_slot: Option<&VarIdent>,
+        selector: Option<Expr>,
+    ) -> Option<Expr> {
         // Keep the executable trait call and its original operand adjustments.
         // The monitor may consume a contract from the selected implementation.
         let mut fun = super::retained::resolved_callee(target)?;
@@ -1400,8 +1596,10 @@ impl Frame<'_> {
             // its targets' own proved effects; nothing is synthesized here.
             // Under the removed-guarantee control every call goes through the
             // join path, which then assumes nothing about the outcome.
-            if model.control || alias_targets.len() > 1 {
-                return self.pointer_join_call(e, target, args, post_args, alias_targets, delivered_slot);
+            let projection = alias_targets.len() == 1 && model.effects.get(&alias_targets[0])
+                .is_some_and(|e| matches!(e.access, ScalarLoanAccess::SharedProjection { .. }));
+            if (model.control && !projection) || alias_targets.len() > 1 {
+                return self.pointer_join_call(e, target, args, post_args, alias_targets, delivered_slot, selector);
             }
             fun = &alias_targets[0];
         }
@@ -1416,7 +1614,12 @@ impl Frame<'_> {
             return Some(e.new_x(ExprX::Call { target: target.clone(),
                 args: Arc::new(vec![self.expr(element)?]), post_args: None, body: None }));
         }
-        if self.model.preserving.contains(fun) && post_args.is_none() {
+        let identity = self.model.value_identities.contains(fun)
+            && matches!(target, CallTarget::Fun(CallTargetKind::Static, _, types, ..)
+                if matches!(types.as_slice(), [t] if crate::ast_util::types_equal(t, &e.typ)))
+            && matches!(args.as_slice(), [x] if matches!(&*e.typ, TypX::Int(_) | TypX::Bool)
+                || (is_function_handle(&e.typ) && handle_shape(x, &self.function_handles)));
+        if (identity || self.model.preserving.contains(fun)) && post_args.is_none() {
             let values = args.iter().map(|a| self.expr(a)).collect::<Option<Vec<_>>>()?;
             return Some(e.new_x(ExprX::Call {
                 target: target.clone(), args: Arc::new(values), post_args: None, body: None,
@@ -1445,9 +1648,17 @@ impl Frame<'_> {
                             else { ScalarLoanAccess::SharedReturnCopy };
         }
         self.readable_origins.clear();
-        if let ScalarLoanAccess::ParameterReturn { inputs, mutable, path } = &effect.access {
+        if let ScalarLoanAccess::ScalarFrame { mutable, statics, promoted } = &effect.access {
+            return scalar_frame::invoke(self, e, target, args, post_args,
+                &effect, *mutable, statics, *promoted);
+        }
+        if let ScalarLoanAccess::SharedProjection { inputs, sites, promoted, .. } = &effect.access {
+            return projection::invoke(self, e, target, args, post_args, inputs,
+                effect.parameter, *sites, *promoted, delivered_slot);
+        }
+        if let ScalarLoanAccess::ParameterReturn { inputs, mutable, actions, path } = &effect.access {
             if self.input.is_some() { return None; }
-            return shared_group::call_mixed(self, e, target, args, post_args, inputs, mutable, &[], Some(path), delivered_slot);
+            return shared_group::call_mixed(self, e, target, args, post_args, inputs, mutable, actions, Some(path), delivered_slot);
         }
         if let ScalarLoanAccess::SharedParameters { inputs, reads } = &effect.access {
             return shared_group::call(self,e,target,args,post_args,inputs,reads);
@@ -1474,12 +1685,14 @@ impl Frame<'_> {
         for (i, arg) in args.iter().enumerate() {
             let id = self.temp("loan_call_value%");
             let value = if i == effect.parameter {
-                out.extend(self.reference(&PlaceX::spec_temporary(arg.clone()), &id)?);
+                let (setup, init) = self.reference_initializer(&PlaceX::spec_temporary(arg.clone()), &id)?;
+                let PlaceX::Temporary(evaluated) = &init.x else { return None };
+                out.extend(setup);
                 parent = self.tag(&arg.span, &id);
                 if let ScalarLoanAccess::SharedReturnStored(slot) = &effect.access {
                     stored = Some(self.tag(&arg.span, self.stored.get(&id)?.get(&slot.field)?)?);
                 }
-                arg.clone()
+                evaluated.clone()
             } else {
                 self.expr(arg)?
             };
@@ -1559,6 +1772,10 @@ impl Frame<'_> {
             return None;
         }
         self.readable_origins.clear();
+        if !model.control && let Some(key) = self.input.as_ref().and_then(|i| i.frame_key.clone())
+            && let Some(parent) = scalar_frame::single_reborrow(self, arg) {
+            return scalar_frame::callback_operand(self, e, target, arg, width, key, parent, delivered_slot);
+        }
         let s = &e.span;
         let mut out = Vec::new();
         let id = self.temp("loan_call_value%");
@@ -1606,7 +1823,10 @@ impl Frame<'_> {
         outcome.extend(names);
         outcome.extend([returned.clone(), root.clone()]);
         let choice = model.call(s, "shared_callback_choice", vec![self.state(s), root, integer(s, width), returned]);
-        let after = model.call(s, "shared_callback_exit", outcome.clone());
+        // The provider conversion proves the full sequential trace.
+        // vstd::loans::frozen_result_exact proves that this compact
+        // evaluation has the same pair on every admitted invocation.
+        let after = model.call(s, "checked_callback", outcome.clone());
         out.push(stmt(SpannedTyped::new(s, &unit_typ(), ExprX::AssertAssume {
             is_assume: true,
             expr: self.when_admitted(s, choice),
@@ -1619,7 +1839,7 @@ impl Frame<'_> {
             // returned reference: its tag is unconstrained.
             out.push(uninitialized_spec(s, tag_id.clone(), &owner_typ));
         } else {
-            out.push(bind(s, tag_id.clone(), model.call(s, "shared_callback_tag", outcome), Mode::Spec));
+            out.push(bind(s, tag_id.clone(), model.call(s, "frozen_callback_tag", outcome), Mode::Spec));
         }
         let tag = var(s, &tag_id, &owner_typ);
         out.push(assign_local(s, self.monitor.clone(), after));
@@ -1639,6 +1859,7 @@ impl Frame<'_> {
         post_args: &Option<Expr>,
         targets: &[Fun],
         delivered_slot: Option<&VarIdent>,
+        selector: Option<Expr>,
     ) -> Option<Expr> {
         let model = self.model;
         let mut effects = Vec::new();
@@ -1693,10 +1914,18 @@ impl Frame<'_> {
             )?;
             branch_names.push(names);
         }
-        for (effect, names) in effects.iter().zip(&branch_names) {
+        let guards = targets.iter().map(|t| selector.as_ref().map(|v|
+            mk_eq(s, v, &self.target_index(s, t)))).collect::<Vec<_>>();
+        if let Some(any) = guards.iter().flatten().cloned().reduce(|a, b|
+            a.new_x(ExprX::Logical(LogicalOp::Or, a.clone(), b))) {
+            out.push(self.check(s, any,
+                "loan check: the selected function must be among the proved targets".into()));
+        }
+        for ((effect, names), guard) in effects.iter().zip(&branch_names).zip(&guards) {
             let entry_args =
                 vec![self.state(s), parent.clone(), name.clone(), integer(s, effect.width)];
             let condition = names.entry(s, model, entry_args, effect.width);
+            let condition = if let Some(guard) = guard { mk_implies(s, guard, &condition) } else { condition };
             out.push(self.check(
                 s,
                 condition,
@@ -1730,7 +1959,7 @@ impl Frame<'_> {
             // so the caller's own loans keep their state, and drops only the
             // guarantee about the returned reference: its tag is unconstrained.
             let mut disjunction: Option<Expr> = None;
-            for names in &branch_names {
+            for (names, guard) in branch_names.iter().zip(&guards) {
                 let effect_args = vec![self.state(s), parent.clone(), name.clone()];
                 let (branch_tag, branch_post) = names.result(s, model, effect_args);
                 let posts = mk_eq(s, &after, &branch_post);
@@ -1740,6 +1969,9 @@ impl Frame<'_> {
                     let tags = mk_eq(s, &tag, &branch_tag);
                     tags.new_x(ExprX::Logical(LogicalOp::And, tags.clone(), posts))
                 };
+                let both = if let Some(guard) = guard {
+                    guard.new_x(ExprX::Logical(LogicalOp::And, guard.clone(), both))
+                } else { both };
                 disjunction = Some(match disjunction {
                     None => both,
                     Some(d) => d.new_x(ExprX::Logical(LogicalOp::Or, d.clone(), both)),
@@ -1770,7 +2002,11 @@ impl Frame<'_> {
         slot: Option<&VarIdent>,
     ) -> Option<Expr> {
         let incoming = self.temp("loan_transferred_tag%");
-        let (return_tag, post) = names.result(s, self.model, effect_args);
+        let (return_tag, post) = if self.loop_frame.is_some() {
+            names.loop_result(s, self.model, effect_args)
+        } else {
+            names.result(s, self.model, effect_args)
+        };
         let tag = var(s, &incoming, &return_tag.typ);
         out.push(bind(s, incoming, return_tag, Mode::Spec));
         out.push(assign_local(s, self.monitor.clone(), post));
@@ -1974,7 +2210,7 @@ impl Frame<'_> {
             return Some(value);
         }
         let result = if let Some(value) = value {
-            if !plain_result_value(&value.typ) {
+            if !(plain_result_value(&value.typ) || (self.value_entry.is_some() && is_function_handle(&value.typ))) {
                 return None;
             }
             let id = self.temp("loan_scope_value%");
@@ -2025,7 +2261,13 @@ impl Frame<'_> {
             let promised = if let Some(post) = &input.expected_exit {
                 mk_eq(s,&self.state(s),post)
             } else if let Some(key) = &input.frame_key {
-                self.model.call(s, "shared_frame_closed", vec![input.entry.clone(), self.state(s), key.clone()])
+                if let ScalarLoanAccess::ScalarFrame { mutable, .. } = input.access {
+                    self.model.call(s, "scalar_frame_post", vec![
+                        input.entry.clone(), self.state(s), key.clone(), input.parent.clone(), mk_bool(s, mutable),
+                    ])
+                } else {
+                    self.model.call(s, "shared_frame_closed", vec![input.entry.clone(), self.state(s), key.clone()])
+                }
             } else { match &input.access {
                 ScalarLoanAccess::MutableMayWrite => SpannedTyped::new(
                     s,
@@ -2226,24 +2468,52 @@ impl Frame<'_> {
         }).ok()
     }
 
-    /// The instrumented form of a `handle_shape` value: each condition is an
-    /// ordinary expression; the handles themselves access no memory.
-    fn handle_value(&mut self, e: &Expr) -> Option<Expr> {
+    fn target_index(&mut self, s: &Span, fun: &Fun) -> Expr {
+        let next = self.target_indices.len();
+        integer(s, *self.target_indices.entry(fun.clone()).or_insert(next))
+    }
+
+    /// Assign the selector inside the evaluated branch. Neither the
+    /// condition nor a possibly effectful argument is evaluated twice.
+    fn handle_value(&mut self, e: &Expr, slot: &VarIdent) -> Option<Expr> {
+        let capture = |value| mk_block(&e.span,
+            vec![assign_local(&e.span, slot.clone(), value)], Some(e.clone()));
         let x = match &e.x {
-            ExprX::UnaryOpr(..) => return Some(e.clone()),
+            ExprX::UnaryOpr(UnaryOpr::ToDyn(..), inner) if let ExprX::ExecFnByName(fun) = &inner.x =>
+                return Some(capture(self.target_index(&e.span, fun))),
             ExprX::ReadPlace(p, k) => match &p.x {
-                PlaceX::Local(_) => return Some(e.clone()),
+                PlaceX::Local(v) => return Some(capture(self.handle_selectors.get(v)?.clone())),
                 PlaceX::Temporary(t) => {
-                    ExprX::ReadPlace(p.new_x(PlaceX::Temporary(self.handle_value(t)?)), k.clone())
+                    ExprX::ReadPlace(p.new_x(PlaceX::Temporary(self.handle_value(t, slot)?)), k.clone())
                 }
                 _ => return None,
             },
-            ExprX::Block(stmts, Some(tail)) if stmts.is_empty() => {
-                ExprX::Block(stmts.clone(), Some(self.handle_value(tail)?))
+            ExprX::Block(stmts, Some(tail)) => {
+                if stmts.iter().any(|st| !matches!(&st.x, StmtX::Decl { pattern, .. }
+                    if matches!(&pattern.x, PatternX::Var(b)
+                        if !self.owners.contains(&b.name) && matches!(&*b.typ, TypX::Bool | TypX::Int(_))))) {
+                    return None;
+                }
+                let prefix = self.block(e, stmts, &None)?;
+                let ExprX::Block(prefix, None) = &prefix.x else { return None };
+                ExprX::Block(prefix.clone(), Some(self.handle_value(tail, slot)?))
+            }
+            ExprX::Match(p, arms, irrefutable) => {
+                let access = self.access(p, false)?;
+                let mut checked = Vec::new();
+                for arm in arms.iter() {
+                    checked.push(arm.new_x(ArmX {
+                        pattern: arm.x.pattern.clone(),
+                        guard: self.expr(&arm.x.guard)?,
+                        body: self.handle_value(&arm.x.body, slot)?,
+                    }));
+                }
+                let value = e.new_x(ExprX::Match(p.clone(), Arc::new(checked), *irrefutable));
+                return Some(mk_block(&e.span, access, Some(value)));
             }
             ExprX::If(c, y, Some(n)) => {
                 let c = self.expr(c)?;
-                ExprX::If(c, self.handle_value(y)?, Some(self.handle_value(n)?))
+                ExprX::If(c, self.handle_value(y, slot)?, Some(self.handle_value(n, slot)?))
             }
             _ => return None,
         };
@@ -2336,7 +2606,7 @@ impl Frame<'_> {
                             vec![
                                 self.state(s),
                                 self.tag(s, &owner.id)?,
-                                integer(s, owner.width),
+                                owner.width.clone(),
                                 next.clone(),
                             ],
                         ));
@@ -2348,6 +2618,7 @@ impl Frame<'_> {
                     invs
                 };
                 let history = loop_history::infer(self, e, &mut prefix, &mut predicates);
+                let last_choice = loop_refs::last_choice(self, e, &mut prefix, &mut predicates);
                 let mut loop_expr = e.clone();
                 let ExprX::Loop {
                     cond, body, invs, loop_isolation, ..
@@ -2373,6 +2644,7 @@ impl Frame<'_> {
                 }
                 self.initialized_refs = initialized_on_entry;
                 let mut uses_origin = HashSet::new();
+                uses_origin.extend(last_choice);
                 if self.loop_frame.is_some() {
                     for (id, write) in self.loop_refs.indirect_at(label.id) {
                         if !self.initialized_refs.contains(id) {
@@ -2437,6 +2709,23 @@ impl Frame<'_> {
                     self.loop_read_tags(cond, body, &stable_tags)
                 });
                 if let Some((reads, false)) = &loop_reads {
+                    // The same foreign read is idempotent. Preserve both the
+                    // zero-iteration state and the one-read state, including
+                    // a still-reserved loan needed after the loop. An active
+                    // loan may be frozen by this read. No writability premise
+                    // is silently carried across the backedge.
+                    if reads.len() == 1 && let Some(owner) = self.active.iter()
+                        .find(|owner| reads.contains(&tag_name(&owner.id))) {
+                        let tag = self.tag(s, &owner.id)?;
+                        let id = self.temp("loan_before_reads%");
+                        let state = self.state(s);
+                        let before = var(s, &id, &state.typ);
+                        prefix.push(bind(s, id, state.clone(), Mode::Spec));
+                        let after = self.model.call(s, "after_access", vec![before.clone(), tag, mk_bool(s, false)]);
+                        let zero = mk_eq(s, &state, &before);
+                        predicates.push(zero.new_x(ExprX::Logical(LogicalOp::Or, zero.clone(), mk_eq(s, &state, &after))));
+                        *loop_isolation = false;
+                    }
                     for (reference, owner) in &self.shared_owners {
                         if reads.contains(&tag_name(reference)) {
                             predicates.push(self.model.call(
@@ -2517,6 +2806,18 @@ impl Frame<'_> {
                     SpannedTyped::new(&p.span, &p.typ, PlaceX::Temporary(self.expr(value)?));
                 ExprX::ReadPlace(place, k.clone())
             }
+            ExprX::ReadPlace(p, k) if let PlaceX::Field(_, base) = &p.x
+                && matches!(&base.x, PlaceX::Local(v) if self.handle_holders.contains(v))
+                && matches!(self.info.read_kind_finals.get(&k.id), Some(ReadKind::Copy)) =>
+            {
+                return Some(e.clone());
+            }
+            ExprX::ReadPlace(p, k) if let PlaceX::Local(v) = &p.x
+                && self.function_handles.contains(v) && !self.owners.contains(v)
+                && matches!(self.info.read_kind_finals.get(&k.id), Some(ReadKind::Copy | ReadKind::Move(_))) =>
+            {
+                return Some(e.clone());
+            }
             ExprX::ReadPlace(p, k) => {
                 match self.info.read_kind_finals.get(&k.id)? {
                     ReadKind::Copy | ReadKind::Move(_) => {}
@@ -2529,6 +2830,15 @@ impl Frame<'_> {
                     PlaceX::DerefValue(ValueDeref::Shared, target, _) => value.new_typ(target),
                     _ => value,
                 });
+            }
+            ExprX::Assign { place, rhs, op: None, typ, resolve }
+                if let PlaceX::Local(id) = &place.x && self.function_handles.contains(id) =>
+            {
+                let ExprX::Var(slot) = &self.handle_selectors.get(id)?.x else { return None };
+                if !handle_shape(rhs, &self.function_handles) || self.owners.contains(id) { return None; }
+                let slot = slot.clone();
+                ExprX::Assign { place: place.clone(), rhs: self.handle_value(rhs, &slot)?,
+                    op: None, typ: typ.clone(), resolve: *resolve }
             }
             ExprX::Assign {
                 place,
@@ -2638,12 +2948,47 @@ impl Frame<'_> {
     }
 }
 
-fn value_signature(f: &Function) -> bool {
+/// Rust function pointers also use the shared dyn Fn representation in
+/// the value logic. Only a real fn pointer in the source signature can
+/// be returned here without transferring a loan to a captured environment.
+fn returns_pointer(f: &Function) -> bool {
+    is_function_handle(&f.x.outer_ret.x.typ) && f.x.attrs.loan_signature.as_ref()
+        .is_some_and(|sig| matches!(sig.output, LoanType::Callable { .. }))
+}
+
+pub(super) fn value_signature(f: &Function) -> bool {
     super::scalar_value_signature(&f.x.kind, f.x.mode, &f.x.typ_params, &f.x.params, &f.x.outer_ret)
+        || (returns_pointer(f) && matches!(f.x.kind, FunctionKind::Static)
+            && f.x.mode == Mode::Exec && f.x.outer_ret.x.mode == Mode::Exec
+            && f.x.typ_params.is_empty() && f.x.params.iter().all(|p|
+                p.x.mode == Mode::Exec && matches!(&*p.x.typ, TypX::Int(_) | TypX::Bool)))
+}
+
+fn identity_signature(f: &Function) -> bool {
+    let ([param], [t]) = (f.x.params.as_slice(), f.x.typ_params.as_slice()) else { return false };
+    matches!(f.x.kind, FunctionKind::Static) && f.x.mode == Mode::Exec
+        && param.x.mode == Mode::Exec && f.x.outer_ret.x.mode == Mode::Exec
+        && matches!(&*param.x.typ, TypX::TypParam(v) if v == t)
+        && crate::ast_util::types_equal(&param.x.typ, &f.x.outer_ret.x.typ)
+}
+
+/// A syntactic identity has no instructions besides the argument move
+/// and return. This rule certifies only instances with no retaggable
+/// leaves. In particular a reference, Box or closure needs another rule.
+fn scalar_identity(f: &Function, body: &Expr, info: &ResolutionInfo) -> bool {
+    if !identity_signature(f) || f.x.attrs.is_external_body || f.x.proxy.is_some() { return false; }
+    let mut e = body;
+    while let ExprX::Block(stmts, Some(tail)) = &e.x {
+        if !stmts.is_empty() { return false; }
+        e = tail;
+    }
+    matches!(&e.x, ExprX::ReadPlace(p, k)
+        if matches!(&p.x, PlaceX::Local(v) if v == &f.x.params[0].x.name)
+        && matches!(info.read_kind_finals.get(&k.id), Some(ReadKind::Move(_) | ReadKind::Copy)))
 }
 
 pub(super) fn value_candidate(f: &Function, body: &Expr, info: &ResolutionInfo) -> bool {
-    value_signature(f) && crate::ast_visitor::expr_visitor_check(body, &mut |_, expr| {
+    scalar_identity(f, body, info) || value_signature(f) && crate::ast_visitor::expr_visitor_check(body, &mut |_, expr| {
         match &expr.x {
             ExprX::BorrowMut(_) | ExprX::TwoPhaseBorrowMut(_) => Err(()),
             ExprX::ReadPlace(_, k) if matches!(info.read_kind_finals.get(&k.id), Some(ReadKind::ImmutBor)) => Err(()),
@@ -2770,7 +3115,7 @@ pub(super) fn scalar_parameter<'a>(&self, f: &'a Function) -> Option<(usize, &'a
 /// It never becomes a premise of the author's own verification conditions.
 fn enter_parameter(
     frame: &mut Frame, f: &Function, p: &Param, effect: &ScalarLoanEffect,
-    nested: Option<&BTreeSet<(Dt, Ident)>>, statics: &BTreeSet<Arc<LoanStatic>>,
+    nested: Option<&BTreeSet<(Dt, Ident)>>, statics: &BTreeSet<Arc<LoanStatic>>, promoted: bool,
 ) -> Vec<Stmt> {
     let s = &p.span;
     let mut stmts = Vec::new();
@@ -2892,6 +3237,10 @@ fn enter_parameter(
             }
             frame.stored.insert(p.x.name.clone(), shadows);
         }
+        if promoted {
+            let world = model.call(s, "promoted_world", vec![entry.clone()]);
+            domain = domain.new_x(ExprX::Logical(LogicalOp::And, domain.clone(), world));
+        }
         for global in statics {
             let world = model.call(s, "static_world", vec![
                 entry.clone(), model.static_name(s, global), integer(s, global.width),
@@ -2975,20 +3324,28 @@ pub(super) fn instrument(
     if !model.operations.contains_key("initial_state") {
         return Err(PhysicalCoverage::ModelUnavailable);
     }
+    if scalar_identity(f, body, info) {
+        return Ok((body.clone(), PhysicalCoverage::ScalarIdentity));
+    }
     let parameter = model.scalar_parameter(f);
+    let transfer = flow::signature(f);
+    let projection = projection::projection_signature(f).and_then(|inputs| {
+        let origin = f.x.attrs.loan_signature.as_ref()?.retained.as_ref()?.parameter;
+        (inputs.contains(&origin) && projection::valid_origin(f, origin)).then_some((inputs, origin))
+    });
     let group = shared_group_signature(f);
     let returned = parameter.as_ref()
         .and_then(|(index, p, _)| shared_return::plan(f, *index, p, body, info, model));
     let group_return = group.as_ref().and_then(|inputs| {
         if !matches!(&*f.x.outer_ret.x.typ, TypX::MutRef(_))
             || model.spatial_posts.contains_key(&f.x.name) { return None; }
-        parameter_return::plan(f, body, info, inputs, &[])
+        parameter_return::plan_with_accesses(f, body, info, inputs, model)
     });
     if f.x.outer_ret.x.mode == Mode::Exec && is_borrowed_resource_type(&f.x.outer_ret.x.typ)
-        && returned.is_none() && group_return.is_none() {
+        && !returns_pointer(f) && returned.is_none() && group_return.is_none() && projection.is_none() {
         return Err(PhysicalCoverage::ReturnedReferenceNeedsLowering);
     }
-    if parameter.is_none() && group.is_none()
+    if parameter.is_none() && group.is_none() && projection.is_none() && transfer.is_none()
         && f.x
             .params
             .iter()
@@ -3006,13 +3363,16 @@ pub(super) fn instrument(
     let mut used_fields = BTreeSet::new();
     let mut statics = BTreeSet::new();
     let mut interface_call = false;
+    let mut promoted = false;
     expr_visitor_walk(body, &mut |e| {
         if proof_observation(e) {
             return VisitorControlFlow::Return;
         }
+        promoted |= projection::promoted_unit_slot(e, info);
         has_loop |= matches!(&e.x, ExprX::Loop { .. });
         if let ExprX::Call { target: CallTarget::Fun(CallTargetKind::Static, callee, ..), .. } = &e.x {
-            interface_call |= model.interface_calls.contains_key(callee);
+            interface_call |= model.interface_calls.contains_key(callee)
+                || model.effect_aliases.contains_key(callee);
             let direct = model.effects.get(callee).into_iter();
             let aliased = model
                 .effect_aliases
@@ -3026,6 +3386,11 @@ pub(super) fn instrument(
                         used_fields.insert((slot.datatype.clone(), slot.field.clone()));
                     }
                     ScalarLoanAccess::SharedReturnStatic(global) => { statics.insert(global.clone()); }
+                    ScalarLoanAccess::SharedProjection { promoted: uses_slot, .. } => promoted |= *uses_slot,
+                    ScalarLoanAccess::ScalarFrame { statics: dependencies, promoted: uses_slot, .. } => {
+                        statics.extend(dependencies.iter().cloned());
+                        promoted |= *uses_slot;
+                    }
                     _ => {}
                 }
             }
@@ -3050,7 +3415,7 @@ pub(super) fn instrument(
         has_borrow |= p.is_some();
         if let Some(p) = p
             && let Some(v) = borrowed_local(p)
-            && (model.width(&p.typ).is_some() || matches!(&p.x, PlaceX::Field(..)))
+            && (model.width(&p.typ).is_some() || is_function_handle(&p.typ) || matches!(&p.x, PlaceX::Field(..)))
         {
             owners.insert(v.clone());
         }
@@ -3074,14 +3439,14 @@ pub(super) fn instrument(
             && (scalar_or_array(&f.x.outer_ret.x.typ)
                 || matches!(&*f.x.outer_ret.x.typ, TypX::Datatype(Dt::Tuple(0), ..)))
     });
-    if parameter.is_some() && has_borrow && returned.is_none() && !nested && nested_mut.is_none() && !mutable_frame {
+    if parameter.is_some() && projection.is_none() && transfer.is_none() && has_borrow && returned.is_none() && !nested && nested_mut.is_none() && !mutable_frame {
         // This contract has one fresh argument name. Nested retags and local
         // allocations need a supply of fresh names for the whole activation.
         return Err(PhysicalCoverage::ParameterNeedsLowering);
     }
     let value_only = parameter.is_none() && owners.is_empty() && !has_borrow
         && !f.x.attrs.is_external_body && f.x.proxy.is_none() && value_signature(f);
-    if owners.is_empty() && parameter.is_none() && group.is_none() && !value_only {
+    if owners.is_empty() && parameter.is_none() && group.is_none() && projection.is_none() && transfer.is_none() && !value_only {
         return Err(PhysicalCoverage::NoLocalOwnerSelected);
     }
     let monitor = VarIdent(
@@ -3100,6 +3465,9 @@ pub(super) fn instrument(
         uninitialized_decls: HashSet::new(),
         initialized_refs: BTreeSet::new(),
         function_handles: BTreeSet::new(),
+        handle_selectors: HashMap::new(),
+        handle_holders: HashSet::new(),
+        target_indices: HashMap::new(),
         readable_origins: Default::default(),
         loop_refs: if has_loop {
             loop_refs::LoopReferences::infer(body, info, model)
@@ -3120,19 +3488,42 @@ pub(super) fn instrument(
         value_entry: None,
         loop_frame: None,
     };
-    if let (Some(inputs), Some((plan, path))) = (&group, group_return) {
+    if let Some((inputs, results)) = transfer {
+        return flow::instrument(&mut frame, f, body, inputs, results)
+            .ok_or_else(|| match &frame.missing_contract {
+                Some((fun, at)) => PhysicalCoverage::MissingCallContract {
+                    callee: crate::ast_util::fun_as_friendly_rust_name(fun), span: at.as_string.to_string(),
+                },
+                None => PhysicalCoverage::UnsupportedBody { span: body.span.as_string.to_string() },
+            });
+    }
+    if let Some((inputs, parameter)) = projection {
+        return projection::instrument(&mut frame, f, body, &inputs, parameter, promoted)
+            .ok_or_else(|| match &frame.missing_contract {
+                Some((fun, span)) => PhysicalCoverage::MissingCallContract {
+                    callee: crate::ast_util::fun_as_friendly_rust_name(fun),
+                    span: span.as_string.to_string(),
+                },
+                None => PhysicalCoverage::UnsupportedBody {
+                    span: frame.first_pending.as_ref().unwrap_or(&body.span).as_string.to_string(),
+                }
+            });
+    }
+    if let (Some(inputs), Some((plan, path, actions))) = (&group, group_return) {
         let mutable = shared_group::mutable_mask(f, inputs);
-        let entry = shared_group::enter(&mut frame, f, inputs, &mutable, &[], Some(&path));
+        let entry = shared_group::enter(&mut frame, f, inputs, &mutable, &actions, Some(&path), false, false);
         let checked = parameter_return::finish(&mut frame, plan).ok_or_else(||
             PhysicalCoverage::UnsupportedBody { span: body.span.as_string.to_string() })?;
         let coverage = PhysicalCoverage::ParameterReturnInstrumented {
-            inputs: Arc::new(inputs.clone()), mutable: Arc::new(mutable), path: Arc::new(path),
+            inputs: Arc::new(inputs.clone()), mutable: Arc::new(mutable), actions: Arc::new(actions), path: Arc::new(path),
         };
         return Ok((mk_block(&body.span, entry, Some(checked)), coverage));
     }
+    let group_frame = group.as_ref().is_some_and(|inputs| interface_call && !has_loop
+        && !shared_group::mutable_mask(f, inputs).iter().any(|m| *m));
     let group = if let Some(inputs) = group {
-        let actions = shared_group::actions(f, body, info, model, &inputs).ok_or_else(||
-            PhysicalCoverage::UnsupportedBody { span: body.span.as_string.to_string() })?;
+        let actions = if group_frame { vec![] } else { shared_group::actions(f, body, info, model, &inputs).ok_or_else(||
+            PhysicalCoverage::UnsupportedBody { span: body.span.as_string.to_string() })? };
         Some((inputs,actions))
     } else {
         shared_group::guarded_single(f).and_then(|inputs| {
@@ -3142,8 +3533,10 @@ pub(super) fn instrument(
     };
     let (mut entry, coverage) = if let Some((inputs, actions)) = group {
         let mutable = shared_group::mutable_mask(f,&inputs);
-        let entry = shared_group::enter(&mut frame,f,&inputs,&mutable,&actions,None);
-        let coverage = if let [(parameter, width)] = inputs.as_slice() {
+        let entry = shared_group::enter(&mut frame,f,&inputs,&mutable,&actions,None,group_frame,promoted);
+        let coverage = if group_frame {
+            PhysicalCoverage::SharedGroupFrameInstrumented { inputs: Arc::new(inputs) }
+        } else if let [(parameter, width)] = inputs.as_slice() {
             PhysicalCoverage::ConditionalScalarCalleeInstrumented {
                 parameter: *parameter, width: *width, actions: Arc::new(actions),
             }
@@ -3160,9 +3553,9 @@ pub(super) fn instrument(
             let access=ScalarLoanAccess::MutableCalls {actions:Arc::new(actions)};
             (access.clone(),PhysicalCoverage::MutableScalarCalleeInstrumented {parameter,width,access})
         } else if mutable_frame {
-            // Check every operation and all protector exits in this activation.
-            // A caller needs a separate, body-proved transition on its monitor.
-            (ScalarLoanAccess::MutableMayWrite, PhysicalCoverage::MutableFrameBodyInstrumented { parameter, width })
+            let effect = scalar_frame::candidate(f, parameter, width, true, &statics, promoted);
+            (effect.clone().unwrap_or(ScalarLoanAccess::MutableMayWrite),
+             PhysicalCoverage::MutableFrameBodyInstrumented { parameter, width, effect })
         } else if slice_effect::element_width(&p.x.typ).is_some() {
             let actions = slice_effect::infer(f,body,p,info,model).ok_or_else(||
                 PhysicalCoverage::UnsupportedBody { span: body.span.as_string.to_string() })?;
@@ -3200,7 +3593,9 @@ pub(super) fn instrument(
                 },
             )
         } else if nested {
-            (ScalarLoanAccess::Shared, PhysicalCoverage::SharedFrameBodyInstrumented { parameter, width })
+            let effect = scalar_frame::candidate(f, parameter, width, false, &statics, promoted);
+            (effect.clone().unwrap_or(ScalarLoanAccess::Shared),
+             PhysicalCoverage::SharedFrameBodyInstrumented { parameter, width, effect })
         } else if matches!(&*p.x.typ, TypX::Decorate(TypDecoration::Ref, _, t) if matches!(&**t, TypX::Primitive(Primitive::Slice, _)))
         {
             (
@@ -3221,7 +3616,7 @@ pub(super) fn instrument(
             width,
             access,
         };
-        (enter_parameter(&mut frame, f, p, &effect, (nested || mutable_frame).then_some(&used_fields), &statics), coverage)
+        (enter_parameter(&mut frame, f, p, &effect, (nested || mutable_frame).then_some(&used_fields), &statics, promoted), coverage)
     } else if value_only {
         let s = &body.span;
         let typ = &model.operations["initial_state"].1;
@@ -3243,11 +3638,16 @@ pub(super) fn instrument(
     };
     // An isolated frame starts after initialization of immutable statics.
     // Every call that names the same item observes the same allocation.
-    if frame.input.is_none() && !value_only {
+    if frame.input.is_none() && frame.shared_group.is_none() && !value_only {
         let s = &body.span;
+        if promoted {
+            let world = vec![frame.state(s), model.call(s, "promoted_root", vec![])];
+            entry.extend(frame.transition(s, model.call(s, "fresh_ok", world.clone()),
+                model.call(s, "after_alloc", world), "initializing a promoted reference slot"));
+        }
         for global in &statics {
             let world = vec![frame.state(s), model.static_name(s, global)];
-            entry.extend(frame.transition(s, model.call(s, "fresh_ok", world.clone()),
+            entry.extend(frame.transition(s, model.call(s, "static_setup_ok", world.clone()),
                 model.call(s, "after_alloc", world), "initializing an immutable static"));
         }
     }

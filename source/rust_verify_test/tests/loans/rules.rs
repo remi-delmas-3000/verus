@@ -392,17 +392,17 @@ fn w04p_escape_positive() {
         .coverage(&[
             ("apply", "shared_frame_body_instrumented"),
             ("first", "shared_scalar_return_instrumented"),
-            ("get", "returned_reference_needs_lowering"),
-            ("id", "parameter_needs_lowering"),
-            ("u_block", "unsupported_body"),
-            ("u_borrow", "unsupported_body"),
-            ("u_cast", "missing_call_contract"),
-            ("u_generic", "missing_call_contract"),
-            ("u_match", "unsupported_body"),
-            ("u_reassign", "unsupported_body"),
-            ("u_return", "missing_call_contract"),
-            ("u_struct", "unsupported_body"),
-            ("u_tuple", "unsupported_body"),
+            ("get", "value_callee_preserves_monitor"),
+            ("id", "scalar_identity"),
+            ("u_block", "local_frame_instrumented"),
+            ("u_borrow", "local_frame_instrumented"),
+            ("u_cast", "local_frame_instrumented"),
+            ("u_generic", "local_frame_instrumented"),
+            ("u_match", "local_frame_instrumented"),
+            ("u_reassign", "local_frame_instrumented"),
+            ("u_return", "local_frame_instrumented"),
+            ("u_struct", "local_frame_instrumented"),
+            ("u_tuple", "local_frame_instrumented"),
         ])
         .sst(
             "u_borrow",
@@ -431,9 +431,10 @@ fn x04_checked_getter() {
         .coverage(&[
             ("apply", "shared_frame_body_instrumented"),
             ("first", "shared_scalar_return_instrumented"),
-            ("get", "returned_reference_needs_lowering"),
-            ("uses", "missing_call_contract"),
+            ("get", "value_callee_preserves_monitor"),
+            ("uses", "local_frame_instrumented"),
         ])
+        .callback_result("uses", "x04_checked_getter::get", "checked_callback_result")
         .sst(
             "get",
             &[

@@ -8,7 +8,7 @@ use rustc_span::def_id::DefId;
 use rustc_trait_selection::traits::outlives_bounds::InferCtxtExt;
 use rustc_type_ir::BoundVarIndexKind;
 use std::sync::Arc;
-use vir::ast::{LoanLifetime, LoanSignature, LoanType};
+use vir::ast::{LoanLifetime, LoanOccurrence, LoanProjection, LoanResidual, LoanSignature, LoanType, LoanVariance};
 
 fn lifetime(r: ty::Region<'_>) -> LoanLifetime {
     match r.kind() {
@@ -26,7 +26,18 @@ fn shape<'tcx>(tcx: TyCtxt<'tcx>, t: Ty<'tcx>) -> LoanType {
         ty::Ref(r, referent, m) => {
             LoanType::Reference(lifetime(*r), m.is_mut(), Arc::new(shape(tcx, *referent)))
         }
-        ty::RawPtr(t, _) => LoanType::RawPointer(Arc::new(shape(tcx, *t))),
+        ty::RawPtr(t, m) => LoanType::RawPointer { mutable: m.is_mut(), pointee: Arc::new(shape(tcx, *t)) },
+        ty::Adt(def, args) if Some(def.did()) == tcx.lang_items().owned_box() =>
+            LoanType::OwnedBox(Arc::new(shape(tcx, args.type_at(0)))),
+        ty::FnPtr(sig, hdr) => {
+            let binder = sig.with(*hdr);
+            let sig = binder.skip_binder();
+            LoanType::Callable {
+                binders: bound_regions(binder.bound_vars()),
+                inputs: sig.inputs().iter().map(|t| shape(tcx, *t)).collect(),
+                output: Arc::new(shape(tcx, sig.output())),
+            }
+        }
         ty::Tuple(ts) => LoanType::Tuple(ts.iter().map(|t| shape(tcx, t)).collect()),
         ty::Array(t, _) | ty::Slice(t) => LoanType::Elements(Arc::new(shape(tcx, *t))),
         ty::Adt(def, args) => LoanType::Adt(
@@ -126,6 +137,8 @@ pub(crate) fn record(tcx: TyCtxt<'_>, id: DefId) -> LoanSignature {
     let binder = tcx.fn_sig(id).skip_binder();
     let sig = binder.skip_binder();
     let mut out = LoanSignature {
+        callable: None,
+        pointer_flow: None,
         retained: None,
         container_transfer: None,
         scalar_loan_effect: None,
@@ -249,160 +262,240 @@ pub(crate) fn dropped_bounds<'tcx>(tcx: TyCtxt<'tcx>, callable: Ty<'tcx>) -> Vec
     }
 }
 
-/// A region of the pointer type, as named by the coercion's annotation.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum PtrRegion<'tcx> {
-    /// A region of the pointer's own `for<..>` binder, instantiated at each call.
-    Bound(u32),
-    Static,
-    /// A region of the enclosing item.
-    Free(ty::Region<'tcx>),
-    /// Erased: the coercion has no annotation that names it.
-    Unknown,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Slot {
-    Input(usize),
-    Output,
-}
-
-/// Rule FP, step 1: a dropped implied bound of the target, mapped onto the pointer type.
+/// The strings are for diagnostics. The verifier consumes the typed
+/// conditions, which retain the provider binder and both occurrences.
 pub(crate) struct MappedConditions {
-    /// Rendered per-call conditions, e.g. "for<'x> 'x: 'long".
     pub conditions: Vec<String>,
-    /// For each per-call condition `'u: 'l` with `'u` at input `i` and `'l` at the result:
-    /// the result derives from argument `i` (checker B).
-    pub edges: Vec<usize>,
+    pub residuals: Vec<LoanResidual>,
+    pub type_arguments: Vec<LoanType>,
 }
 
-/// Line up the target's signature (identity substitution, late-bound regions liberated)
-/// against the pointer signature, and record for each target region where it occurs in
-/// the pointer type and whether that occurrence bounds it from above or from below.
-/// Inputs are contravariant: a pointer region at a covariant input position is an upper
-/// bound of the target region (`'x: 'inp`), at the output a lower bound (`'out: 'long`).
-/// Under `&mut` both bounds apply.
+struct Mapping<'tcx> {
+    occurrences: Vec<(LoanLifetime, LoanOccurrence)>,
+    captures: Vec<ty::Region<'tcx>>,
+}
+
+fn flip(v: LoanVariance) -> LoanVariance {
+    match v {
+        LoanVariance::Covariant => LoanVariance::Contravariant,
+        LoanVariance::Contravariant => LoanVariance::Covariant,
+        LoanVariance::Invariant => v,
+    }
+}
+
+impl<'tcx> Mapping<'tcx> {
+    fn classify(&mut self, r: ty::Region<'tcx>) -> LoanLifetime {
+        match r.kind() {
+            ty::ReBound(..) | ty::ReStatic | ty::ReEarlyParam(_) => lifetime(r),
+            ty::ReErased => LoanLifetime::Unrepresented,
+            _ => {
+                let i = self.captures.iter().position(|x| *x == r).unwrap_or_else(|| {
+                    self.captures.push(r);
+                    self.captures.len() - 1
+                });
+                LoanLifetime::Captured(i as u32)
+            }
+        }
+    }
+
+    fn region(&mut self, provider: &LoanLifetime, r: ty::Region<'tcx>, path: &[LoanProjection],
+              variance: LoanVariance, depth: u32) -> Result<(), String> {
+        let region = self.classify(r);
+        let key = match provider {
+            // A variable bound inside a callback belongs to that callback.
+            // Preserve alpha-equivalent local binders without adding them
+            // to the enclosing call's instantiation environment.
+            LoanLifetime::Bound(n, _) if *n < depth => {
+                return if *provider == region { Ok(()) } else {
+                    Err(format!("nested callback binders differ at {path:?}"))
+                };
+            }
+            LoanLifetime::Bound(n, i) => LoanLifetime::Bound(n - depth, *i),
+            other => other.clone(),
+        };
+        if matches!(&region, LoanLifetime::Bound(n, _) if *n < depth) {
+            return Err(format!("the nested callback captures a provider region at {path:?}"));
+        }
+        self.occurrences.push((key, LoanOccurrence {
+            region, path: path.to_vec(), variance, binder_depth: depth,
+        }));
+        Ok(())
+    }
+
+    fn walk(&mut self, t: &LoanType, p: Ty<'tcx>, path: &[LoanProjection],
+            v: LoanVariance, depth: u32) -> Result<(), String> {
+        use LoanProjection as P;
+        use LoanVariance::Invariant;
+        let at = |item| {
+            let mut result = path.to_vec();
+            result.push(item);
+            result
+        };
+        match (t, p.kind()) {
+            (LoanType::Reference(life, mutable, inner), ty::Ref(r, to, m)) if *mutable == m.is_mut() => {
+                self.region(life, *r, path, v, depth)?;
+                self.walk(inner, *to, &at(P::Pointee), if *mutable { Invariant } else { v }, depth)
+            }
+            (LoanType::RawPointer { mutable, pointee }, ty::RawPtr(to, m)) if *mutable == m.is_mut() =>
+                self.walk(pointee, *to, &at(P::Pointee), if *mutable { Invariant } else { v }, depth),
+            (LoanType::OwnedBox(inner), ty::Adt(_, args)) =>
+                self.walk(inner, args.type_at(0), &at(P::Pointee), v, depth),
+            (LoanType::Tuple(fields), ty::Tuple(ts)) if fields.len() == ts.len() => {
+                for (i, (f, ty)) in fields.iter().zip(ts.iter()).enumerate() {
+                    self.walk(f, ty, &at(P::Field(i)), v, depth)?;
+                }
+                Ok(())
+            }
+            (LoanType::Elements(inner), ty::Array(to, _) | ty::Slice(to)) =>
+                self.walk(inner, *to, &at(P::Element), v, depth),
+            (LoanType::Adt(_, args), ty::Adt(_, actuals)) if args.len() == actuals.len() => {
+                for (i, (a, actual)) in args.iter().zip(actuals.iter()).enumerate() {
+                    let path = at(P::TypeArgument(i));
+                    // Invariance is conservative for abstract ADTs. We may
+                    // require extra proofs but never ignore a direction.
+                    match (a, actual.kind()) {
+                        (LoanType::Lifetime(l), GenericArgKind::Lifetime(r)) => self.region(l, r, &path, Invariant, depth)?,
+                        (_, GenericArgKind::Type(ty)) => self.walk(a, ty, &path, Invariant, depth)?,
+                        (LoanType::Leaf, GenericArgKind::Const(_)) => {}
+                        _ => return Err(format!("generic argument mismatch at {path:?}")),
+                    }
+                }
+                Ok(())
+            }
+            (LoanType::Callable { binders, inputs, output }, ty::FnPtr(sig, hdr)) => {
+                let pointer = sig.with(*hdr);
+                let sig = pointer.skip_binder();
+                if *binders != bound_regions(pointer.bound_vars()) || inputs.len() != sig.inputs().len() {
+                    return Err(format!("nested callback arity or binder mismatch at {path:?}"));
+                }
+                for (i, (a, b)) in inputs.iter().zip(sig.inputs()).enumerate() {
+                    self.walk(a, *b, &at(P::CallbackInput(i)), flip(v), depth + 1)?;
+                }
+                self.walk(output, sig.output(), &at(P::CallbackOutput), v, depth + 1)
+            }
+            (LoanType::Parameter(_) | LoanType::Leaf, _) => Ok(()),
+            _ => Err(format!("cannot account for the pointer lifetime at {path:?}")),
+        }
+    }
+}
+
+fn outer(o: &LoanOccurrence) -> LoanLifetime {
+    match o.region {
+        LoanLifetime::Bound(n, i) if n >= o.binder_depth => LoanLifetime::Bound(n - o.binder_depth, i),
+        _ => o.region.clone(),
+    }
+}
+
+/// Compute the constraints of the wrapper for the pointer signature. Both
+/// local proofs and consumers of metadata use the same binder coordinates.
 pub(crate) fn mapped_conditions<'tcx>(
     tcx: TyCtxt<'tcx>,
     target: DefId,
     args: ty::GenericArgsRef<'tcx>,
     pointer: ty::PolyFnSig<'tcx>,
+    imported: Option<&LoanSignature>,
 ) -> Result<MappedConditions, String> {
-    use std::collections::HashMap;
-    let Some(local) = target.as_local() else {
-        return Err("the target is not a local function, so its implied bounds are not available".into());
+    use LoanProjection as P;
+    use LoanVariance::{Contravariant, Covariant};
+    let local;
+    let sig = if target.is_local() {
+        local = record(tcx, target);
+        &local
+    } else {
+        let imported = imported.ok_or("the imported target lacks verified loan signature metadata")?;
+        // Reject metadata from a provider with different binder positions.
+        let expected = record(tcx, target);
+        if expected.inputs != imported.inputs || expected.output != imported.output
+            || expected.bound_regions != imported.bound_regions
+            || expected.declared_outlives != imported.declared_outlives {
+            return Err("the imported loan signature differs from the Rust declaration".into());
+        }
+        imported
     };
-    let binder = tcx.fn_sig(target).instantiate_identity().skip_normalization();
-    let sig = tcx.liberate_late_bound_regions(target, binder);
+    let bounds = sig.implied_outlives.as_ref().ok_or("the target does not export its implied bounds")?;
     let names: Vec<String> = pointer.bound_vars().iter().enumerate().map(|(i, v)| match v {
         ty::BoundVariableKind::Region(k) => k.get_name(tcx).map_or(format!("'_{i}"), |n| n.to_string()),
         _ => format!("'_{i}"),
     }).collect();
     let ptr = pointer.skip_binder();
-    let classify = |r: ty::Region<'tcx>| match r.kind() {
-        ty::ReBound(BoundVarIndexKind::Bound(_), br) => PtrRegion::Bound(br.var.as_u32()),
-        ty::ReBound(..) => PtrRegion::Unknown,
-        ty::ReStatic => PtrRegion::Static,
-        ty::ReErased => PtrRegion::Unknown,
-        _ => PtrRegion::Free(r),
-    };
-    // (target region) -> list of (pointer region, slot, depth, is_upper)
-    let mut uppers: HashMap<ty::Region<'tcx>, Vec<(PtrRegion<'tcx>, Slot, usize)>> = HashMap::new();
-    let mut lowers: HashMap<ty::Region<'tcx>, Vec<(PtrRegion<'tcx>, Slot, usize)>> = HashMap::new();
-    fn walk<'tcx>(
-        t: Ty<'tcx>, p: Ty<'tcx>, slot: Slot, depth: usize, invariant: bool,
-        classify: &dyn Fn(ty::Region<'tcx>) -> PtrRegion<'tcx>,
-        uppers: &mut HashMap<ty::Region<'tcx>, Vec<(PtrRegion<'tcx>, Slot, usize)>>,
-        lowers: &mut HashMap<ty::Region<'tcx>, Vec<(PtrRegion<'tcx>, Slot, usize)>>,
-    ) -> Result<(), String> {
-        match (t.kind(), p.kind()) {
-            (ty::Ref(rt, tt, m), ty::Ref(rp, tp, _)) => {
-                let entry = (classify(*rp), slot, depth);
-                let input = matches!(slot, Slot::Input(_));
-                if invariant || input { uppers.entry(*rt).or_default().push(entry); }
-                if invariant || !input { lowers.entry(*rt).or_default().push(entry); }
-                walk(*tt, *tp, slot, depth + 1, invariant || m.is_mut(), classify, uppers, lowers)
-            }
-            (ty::Ref(..), _) => Err("the pointer type does not have a reference where the target has one".into()),
-            _ if !t.walk().any(|g| matches!(g.kind(), GenericArgKind::Lifetime(_))) => Ok(()),
-            _ => Err(format!("a region of the target inside `{t}` is not reachable through references")),
-        }
-    }
-    if sig.inputs().len() != ptr.inputs().len() {
+    if sig.inputs.len() != ptr.inputs().len() {
         return Err("the pointer type has a different number of parameters".into());
     }
-    for (i, (t, p)) in sig.inputs().iter().zip(ptr.inputs().iter()).enumerate() {
-        walk(*t, *p, Slot::Input(i), 0, false, &classify, &mut uppers, &mut lowers)?;
+    let mut map = Mapping { occurrences: vec![], captures: vec![] };
+    for (i, (t, p)) in sig.inputs.iter().zip(ptr.inputs()).enumerate() {
+        map.walk(t, *p, &[P::Input(i)], Contravariant, 0)?;
     }
-    walk(sig.output(), ptr.output(), Slot::Output, 0, false, &classify, &mut uppers, &mut lowers)?;
-
-    // The target's implied bounds over the same liberated regions.
-    let infcx = tcx.infer_ctxt().build(ty::TypingMode::non_body_analysis());
-    let wf = tcx.assumed_wf_types(local).iter().map(|&(ty, _)| ty);
-    let bounds: Vec<_> = infcx.implied_bounds_tys(local, tcx.param_env(target), wf, true).collect();
-    let show = |r: PtrRegion<'tcx>| match r {
-        PtrRegion::Bound(v) => names.get(v as usize).cloned().unwrap_or_else(|| format!("'_{v}")),
-        PtrRegion::Static => "'static".to_string(),
-        PtrRegion::Free(r) => format!("{r}"),
-        PtrRegion::Unknown => "'_".to_string(),
+    map.walk(&sig.output, ptr.output(), &[P::Output], Covariant, 0)?;
+    let show = |r: &LoanLifetime| match r {
+        LoanLifetime::Bound(_, v) => names.get(*v as usize).cloned().unwrap_or_else(|| format!("'_{v}")),
+        LoanLifetime::Static => "'static".to_string(),
+        LoanLifetime::Captured(i) => format!("{}", map.captures[*i as usize]),
+        LoanLifetime::Early(i) => format!("'early{i}"),
+        LoanLifetime::Unrepresented => "'_".to_string(),
     };
-    let mut out = MappedConditions { conditions: vec![], edges: vec![] };
-    let binder_names = |rs: &[PtrRegion<'tcx>]| {
-        let mut b: Vec<String> = rs.iter().filter_map(|r| matches!(r, PtrRegion::Bound(_)).then(|| show(*r))).collect();
-        b.sort(); b.dedup();
-        if b.is_empty() { String::new() } else { format!("for<{}> ", b.join(", ")) }
+    let mut out = MappedConditions {
+        conditions: vec![], residuals: vec![], type_arguments: args.types().map(|t| shape(tcx, t)).collect(),
     };
-    for bound in bounds {
-        match bound {
-            OutlivesBound::RegionSubRegion(shorter, longer) => {
-                if shorter == longer || longer.is_static() { continue; }
-                for &(u, us, ud) in uppers.get(&longer).into_iter().flatten() {
-                    for &(l, ls, ld) in lowers.get(&shorter).into_iter().flatten() {
-                        if u == l || u == PtrRegion::Static { continue; }
-                        let text = format!("{}{}: {}", binder_names(&[u, l]), show(u), show(l));
-                        if matches!(u, PtrRegion::Unknown) || matches!(l, PtrRegion::Unknown) {
+    let lower = |r: &LoanLifetime| map.occurrences.iter().filter_map(|(k, o)|
+        (k == r && o.variance != Contravariant).then_some(o)).collect::<Vec<_>>();
+    let upper = |r: &LoanLifetime| map.occurrences.iter().filter_map(|(k, o)|
+        (k == r && o.variance != Covariant).then_some(o)).collect::<Vec<_>>();
+    for (longer, shorter) in bounds.iter().map(|(a,b)| (a,b))
+        .chain(sig.declared_outlives.iter().map(|(_,a,b)| (a,b))) {
+        match longer {
+            LoanType::Lifetime(longer) => {
+                if shorter == longer || matches!(longer, LoanLifetime::Static) { continue; }
+                for u in upper(longer) {
+                    for l in lower(shorter) {
+                        let a = outer(u);
+                        let b = outer(l);
+                        if a == LoanLifetime::Static || (a == b && a != LoanLifetime::Unrepresented) { continue; }
+                        let mut binders: Vec<_> = [&a, &b].into_iter()
+                            .filter(|r| matches!(r, LoanLifetime::Bound(..))).map(show).collect();
+                        binders.sort();
+                        binders.dedup();
+                        let prefix = if binders.is_empty() { String::new() } else { format!("for<{}> ", binders.join(", ")) };
+                        let text = format!("{prefix}{}: {}", show(&a), show(&b));
+                        if a == LoanLifetime::Unrepresented || b == LoanLifetime::Unrepresented {
                             return Err(format!("the condition `{text}` mentions a region the coercion does not name; annotate the pointer type on the `let`"));
                         }
-                        match (u, us, ud, ls, ld) {
-                            (PtrRegion::Bound(_), Slot::Input(i), 0, Slot::Output, 0) => {
-                                out.edges.push(i);
-                                out.conditions.push(text);
-                            }
-                            _ => return Err(format!("the condition `{text}` is not a dependency of the result on one argument, which is the only form the loan monitor checks")),
+                        if !matches!(u.path.as_slice(), [P::Input(_)]) || !matches!(l.path.as_slice(), [P::Output])
+                            || !matches!(a, LoanLifetime::Bound(0, _)) {
+                            return Err(format!("the condition `{text}` requires an unsupported projection from {:?} to {:?}", u.path, l.path));
+                        }
+                        let residual = LoanResidual {
+                            provider_longer: longer.clone(), provider_shorter: shorter.clone(),
+                            longer: u.clone(), shorter: l.clone(),
+                        };
+                        if !out.residuals.contains(&residual) {
+                            out.residuals.push(residual);
+                            out.conditions.push(text);
                         }
                     }
                 }
             }
-            // `T: 'r`: the instantiated `T` must outlive each pointer region that bounds `'r`
-            // from below. The pointer type's own well-formedness provides it when the pointer
-            // has a reference with that region whose pointee contains the instantiated `T`.
-            OutlivesBound::RegionSubParam(shorter, param) => {
-                let actual = tcx.erase_and_anonymize_regions(args.type_at(param.index as usize));
-                let generic = actual.walk().any(|g| match g.kind() {
+            LoanType::Parameter(index) => {
+                let actual = args.type_at(*index as usize);
+                if !actual.walk().any(|g| match g.kind() {
                     GenericArgKind::Lifetime(_) => true,
                     GenericArgKind::Type(t) => matches!(t.kind(), ty::Param(_) | ty::Alias(..)),
                     GenericArgKind::Const(_) => false,
-                });
-                if !generic { continue; }
-                for &(l, _, _) in lowers.get(&shorter).into_iter().flatten() {
+                }) { continue; }
+                for occurrence in lower(shorter) {
+                    let life = outer(occurrence);
                     let carried = ptr.inputs_and_output.iter().any(|t| t.walk().any(|g| matches!(g.kind(),
                         GenericArgKind::Type(t) if matches!(t.kind(), ty::Ref(r, inner, _)
-                            if classify(*r) == l
-                                && tcx.erase_and_anonymize_regions(*inner).walk().any(|h| h == actual.into())))));
+                            if (lifetime(*r) == life || matches!(life, LoanLifetime::Captured(i)
+                                    if map.captures.get(i as usize) == Some(r)))
+                                && life != LoanLifetime::Unrepresented && inner.walk().any(|h|
+                                    h == actual.into())))));
                     if !carried {
-                        return Err(format!("the condition `{actual}: {}` is not implied by the pointer type", show(l)));
+                        return Err(format!("the condition `{actual}: {}` is not implied by the pointer type", show(&life)));
                     }
                 }
             }
-            OutlivesBound::RegionSubAlias(shorter, alias) => {
-                return Err(format!("the bound `{alias:?}: {shorter}` of the target mentions an alias"));
-            }
+            _ => return Err("the target has an unsupported type or alias outlives bound".into()),
         }
     }
-    out.conditions.sort();
-    out.conditions.dedup();
-    let mut edges = out.edges.clone();
-    edges.sort(); edges.dedup();
-    out.edges = edges;
     Ok(out)
 }

@@ -145,12 +145,14 @@ fn example_b() {
         ])
         .coverage(&[]))
         .step(run(B, "example_b.rs")
-        .fails()
-        .no_counts()
-        .errors(&[
-            ("loan check: the result of `example_b::expand_mut` derives from its argument through a bound dropped by a funct", "example_b.rs:19:13", "expand_mut(&mut x)"),
-        ])
-        .coverage(&[]))
+            .fails()
+            .counts(2, 1)
+            .errors(&[("loan check: write must be permitted", "example_b.rs:22:5", "*a")])
+            .coverage(&[
+                ("example_b", "local_frame_instrumented"),
+                ("expand_mut", "shared_projection_instrumented"),
+                ("lifetime_translator_mut", "shared_projection_instrumented"),
+            ]))
         .check();
 }
 
@@ -294,9 +296,10 @@ fn expand_mut_tracked() {
                 )])
                 .coverage(&[]),
         )
-        .step(run(B, "expand_mut_tracked.rs").succeeds().counts(3, 0).coverage(&[
-            ("expand_mut", "returned_reference_needs_lowering"),
-            ("lifetime_translator_mut", "returned_reference_needs_lowering"),
+        .step(run(B, "expand_mut_tracked.rs").succeeds().counts(4, 0).coverage(&[
+            ("expand_mut", "shared_projection_instrumented"),
+            ("lifetime_translator_mut", "shared_projection_instrumented"),
+            ("use_locally", "local_frame_instrumented"),
             ("write_through", "no_local_owner_selected"),
         ]))
         .check();
@@ -331,8 +334,8 @@ fn expand_mut_tracked_moved() {
                     "a.borrow_mut()",
                 )])
                 .coverage(&[
-                    ("expand_mut", "returned_reference_needs_lowering"),
-                    ("lifetime_translator_mut", "returned_reference_needs_lowering"),
+                    ("expand_mut", "shared_projection_instrumented"),
+                    ("lifetime_translator_mut", "shared_projection_instrumented"),
                     ("write_through", "no_local_owner_selected"),
                 ]),
         )
@@ -388,8 +391,8 @@ fn honest_expand_mut_tracked() {
         )
         .step(run(A, "honest_expand_mut_tracked.rs").succeeds().counts(3, 0).coverage(&[]))
         .step(run(B, "honest_expand_mut_tracked.rs").succeeds().counts(3, 0).coverage(&[
-            ("expand_mut", "returned_reference_needs_lowering"),
-            ("lifetime_translator_mut", "returned_reference_needs_lowering"),
+            ("expand_mut", "shared_projection_instrumented"),
+            ("lifetime_translator_mut", "shared_projection_instrumented"),
             ("write_through", "no_local_owner_selected"),
         ]))
         .check();
@@ -425,8 +428,8 @@ fn honest_expand_mut_tracked_moved() {
                     "a.borrow_mut()",
                 )])
                 .coverage(&[
-                    ("expand_mut", "returned_reference_needs_lowering"),
-                    ("lifetime_translator_mut", "returned_reference_needs_lowering"),
+                    ("expand_mut", "shared_projection_instrumented"),
+                    ("lifetime_translator_mut", "shared_projection_instrumented"),
                     ("write_through", "no_local_owner_selected"),
                 ]),
         )

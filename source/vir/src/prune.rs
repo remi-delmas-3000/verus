@@ -1020,13 +1020,14 @@ pub fn prune_krate_for_module_or_krate(
         unreachable!();
     }
     if let Some(path) = instrumentation_module {
-        // The pass creates these calls after crate-level pruning. Module-level
-        // pruning later sees the calls and keeps only their actual dependencies.
+        // The pass creates these calls after crate-level pruning. Keep
+        // helpers in submodules too. Module-level pruning later sees the
+        // calls and keeps only their actual dependencies.
         root_functions.extend(
             krate
                 .functions
                 .iter()
-                .filter(|f| f.x.owning_module.as_ref() == Some(path))
+                .filter(|f| f.x.owning_module.as_ref().is_some_and(|m| m.matches_prefix(path)))
                 .map(|f| f.x.name.clone()),
         );
     }

@@ -315,9 +315,10 @@ pub struct PointerCoercion {
     pub dropped: Vec<String>,
     /// The per-call side conditions over the pointer's regions, e.g. "for<'x> 'x: 'long".
     pub conditions: Vec<String>,
-    /// For each condition `'u: 'l` with `'u` at argument `i` and `'l` at the result:
-    /// the result of every call through the pointer derives from argument `i`.
-    pub edges: Vec<usize>,
+    /// Typed substitutions with full binder and occurrence identity. The
+    /// strings above are diagnostics only and need not be injective.
+    pub residuals: Vec<crate::ast::LoanResidual>,
+    pub type_arguments: Vec<crate::ast::LoanType>,
 }
 
 pub struct ResolutionInfo {

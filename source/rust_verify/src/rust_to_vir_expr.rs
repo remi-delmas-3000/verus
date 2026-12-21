@@ -2036,11 +2036,13 @@ fn fn_pointer_coercion_to_vir<'tcx>(
             _ => None,
         };
         let pointer = written.unwrap_or_else(|| sig_tys.with(*hdr));
+        let target = Arc::new(vir::ast::FunX { path: bctx.ctxt.def_id_to_vir_path(*id) });
+        let imported = if id.is_local() { None } else {
+            bctx.ctxt.loan_imports.iter().flat_map(|c| &c.functions)
+                .find(|f| f.x.name == target).and_then(|f| f.x.attrs.loan_signature.as_deref())
+        };
         let mapped = crate::loan_signature::mapped_conditions(
-            tcx,
-            *id,
-            target_args.skip_binder(),
-            pointer,
+            tcx, *id, target_args.skip_binder(), pointer, imported,
         )
         .map_err(|why| {
             vir::messages::error(
@@ -2048,14 +2050,14 @@ fn fn_pointer_coercion_to_vir<'tcx>(
                 format!("{message}; {why}"),
             )
         })?;
-        let target = Arc::new(vir::ast::FunX { path: bctx.ctxt.def_id_to_vir_path(*id) });
         bctx.erasure_info.borrow_mut().pointer_coercions.insert(
             e.span.id,
             vir::resolution_inference::PointerCoercion {
                 target,
-                dropped,
+                dropped: if mapped.residuals.is_empty() { vec![] } else { dropped },
                 conditions: mapped.conditions,
-                edges: mapped.edges,
+                residuals: mapped.residuals,
+                type_arguments: mapped.type_arguments,
             },
         );
     } else if bctx.ctxt.cmd_line_args.check_loans
@@ -2108,7 +2110,8 @@ fn fn_pointer_coercion_to_vir<'tcx>(
                 target,
                 dropped: vec![],
                 conditions: vec![],
-                edges: vec![],
+                residuals: vec![],
+                type_arguments: vec![],
             },
         );
     }
@@ -2125,7 +2128,11 @@ pub(crate) fn fn_pointer_source<'tcx>(
     mut e: &'tcx Expr<'tcx>,
 ) -> Result<Option<&'tcx Expr<'tcx>>, VirErr> {
     let tcx = bctx.ctxt.tcx;
-    for _ in 0..64 {
+    let mut visited = std::collections::HashSet::new();
+    loop {
+        if !visited.insert(e.hir_id) {
+            return err_span(e.span, "loan check: cyclic function-pointer initializer cannot justify a call");
+        }
         if let ExprKind::Cast(inner, _) = e.kind {
             e = inner;
         }
@@ -2152,12 +2159,6 @@ pub(crate) fn fn_pointer_source<'tcx>(
             None => return Ok(None),
         }
     }
-    // Requirement 19: reaching the lookup bound is a blocking error, not a
-    // silent fall-through to an unchecked indirect call.
-    err_span(
-        e.span,
-        "loan check: this function-pointer callee was not traced to its source within 64 `let` steps;          the lookup bound is an error (rust#25860)",
-    )
 }
 
 pub(crate) fn expr_to_vir_with_adjustments<'tcx>(

@@ -1,0 +1,535 @@
+% Standalone source for the short Verus design note. Compile with XeLaTeX.
+% The TeX Live fonts are Libertinus, IBM Plex Sans and JuliaMono.
+\documentclass[12pt,a4paper]{article}
+\usepackage[left=23mm,right=23mm,top=22mm,bottom=23mm,footskip=32pt]{geometry}
+\usepackage{fontspec}
+\setmainfont{LibertinusSerif}[Extension=.otf,UprightFont=*-Regular,
+  BoldFont=*-Bold,ItalicFont=*-Italic,BoldItalicFont=*-BoldItalic]
+\setsansfont{IBMPlexSans}[Extension=.otf,UprightFont=*-Regular,
+  BoldFont=*-SemiBold,ItalicFont=*-Italic,BoldItalicFont=*-SemiBoldItalic]
+\setmonofont{JuliaMono}[Extension=.ttf,UprightFont=*-Regular,
+  BoldFont=*-Bold,ItalicFont=*-RegularItalic,BoldItalicFont=*-BoldItalic,
+  Scale=0.86,RawFeature={-calt,-liga,-dlig}]
+\usepackage{xcolor,tikz,booktabs,tabularx,ragged2e,fancyhdr,fvextra,microtype}
+\usetikzlibrary{arrows.meta}
+\usepackage{hyperref,bookmark}
+\definecolor{Ink}{HTML}{132F43}
+\definecolor{Body}{HTML}{1C2D38}
+\definecolor{Muted}{HTML}{4A6475}
+\definecolor{Teal}{HTML}{006964}
+\definecolor{Rust}{HTML}{A23F18}
+\definecolor{Rule}{HTML}{A9C3C9}
+\definecolor{Tint}{HTML}{E8F3F1}
+\hypersetup{unicode=true,colorlinks=true,linkcolor=Teal,urlcolor=Teal,
+  pdftitle={Demonic loan monitoring and function-pointer contracts in Verus},
+  pdfsubject={Why the final read fails in Rust issue 25860},
+  pdflang=en-US,pdfdisplaydoctitle=true}
+\pagestyle{fancy}\fancyhf{}
+\renewcommand{\headrulewidth}{0pt}
+\renewcommand{\footrulewidth}{0.35pt}
+\newcommand{\Revision}{626abfcc46dfe15f49102e432afb44b6a86cd7f6}
+\newcommand{\Fork}{https://github.com/remi-delmas-3000/verus}
+\newcommand{\Fixture}[2]{\href{\Fork/blob/\Revision/source/rust_verify_test/tests/loans/fixtures/#1.rs}{#2}}
+\fancyfoot[L]{\sffamily\fontsize{9}{11}\selectfont\color{Muted}Verus\quad / \quad
+  \href{\Fork/tree/\Revision}{loan-checker-fnptr-wip\quad·\quad626abfcc4}}
+\fancyfoot[R]{\sffamily\bfseries\small\color{Ink}\thepage\quad / \quad 10}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5.5pt plus 1pt minus 1pt}
+\linespread{1.048}
+\frenchspacing\raggedbottom
+\setlength{\emergencystretch}{2em}
+\newcommand{\id}[1]{\leavevmode{\ttfamily\color{Ink}#1}}
+\newcommand{\Bad}[1]{\leavevmode{\sffamily\bfseries\color{Rust}#1}}
+\newcommand{\Kicker}[1]{{\sffamily\bfseries\fontsize{9}{11}\selectfont
+  \addfontfeatures{LetterSpace=9}\color{Teal}\MakeUppercase{#1}}}
+\newcommand{\Head}[3]{%
+  \ifnum#1>1\relax\clearpage\fi
+  \pdfbookmark[0]{#3}{page-#1}%
+  \Kicker{#2}\hfill{\sffamily\small\color{Muted}Verus design note\quad·\quad December 2026}\par
+  \vspace{2pt}{\sffamily\bfseries\color{Ink}\fontsize{23}{27}\selectfont\raggedright #3\par}
+  \vspace{4pt}{\color{Rule}\hrule}\vspace{5pt}}
+\newcommand{\Sub}[1]{\par\addvspace{10pt}%
+  {\sffamily\bfseries\fontsize{14}{17}\selectfont\color{Teal}#1\par}\nobreak}
+\newcommand{\Lead}[1]{{\fontsize{14}{17}\selectfont\color{Ink}#1\par}}
+\newcommand{\THd}[1]{\leavevmode{\sffamily\color{Ink}\bfseries#1}}
+\newcolumntype{Y}{>{\RaggedRight\arraybackslash}X}
+\newcolumntype{P}[1]{>{\RaggedRight\arraybackslash}p{#1}}
+\newenvironment{Grid}{\par\begingroup\fontsize{11.2}{13.2}\selectfont
+  \setlength{\tabcolsep}{5.5pt}\renewcommand{\arraystretch}{1.22}}{\par\endgroup}
+\newcommand{\ListingSize}{\fontsize{12.3}{13.8}\selectfont}
+\DefineVerbatimEnvironment{Code}{Verbatim}{fontsize=\ListingSize,
+  formatcom=\color{Ink},frame=leftline,rulecolor=\color{Rule},framerule=1.4pt,
+  framesep=9pt,xleftmargin=11pt,
+  listparameters={\setlength{\topsep}{4pt}\setlength{\partopsep}{0pt}}}
+\newcommand{\FootnoteText}[1]{\par\vfill{\footnotesize\color{Muted}#1\par}}
+\begin{document}
+\color{Body}
+
+\Head{1}{The problem}{Demonic loan monitoring and function-pointer contracts in Verus}
+
+\Lead{A call returns a reference to the integer 5. We write 6 to the same location through its owner. Can we still read through the old reference?}
+
+Here is the problem in the \Fixture{dropped_bounds/exec_lender_written}{Verus regression suite}. The function \id{lifetime\_translator} returns its second argument. The notation on the next page shows why its body is legal.
+
+\begin{Code}
+fn reader() -> (v: u32)
+    ensures v == 5,
+{
+    let mut x = 5u32;
+    let f: for<'a> fn(&'static &'static (), &'a u32)
+        -> &'static u32 = lifetime_translator;
+    let r = f(&&(), &x);
+    x = 6;
+    *r
+}
+\end{Code}
+
+The plain Rust counterpart type-checked with rustc 1.100.1. The pointer conversion exploits \href{https://github.com/rust-lang/rust/issues/25860}{rustc issue \#25860}. There is no \id{unsafe} block or trusted implementation hiding the mistake.
+
+\Sub{One program, two independent questions}
+
+\textbf{May we call the provider on these arguments?} The pointer appears to turn a borrow of a local into a reference that lives forever. A function-pointer contract has to preserve the lifetime condition that made the provider's implementation valid.
+
+\textbf{May we still use what came back?} Even with a justified local return, the subsequent store through the owner invalidates the loan. Demonic loan monitoring checks the permission at the read. A value equality established at return cannot do this.
+
+\Sub{Three variations to keep in mind}
+
+\begin{Grid}
+\begin{tabularx}{\linewidth}{@{}P{.37\linewidth}Y@{}}
+\toprule
+\THd{After the call} & \THd{What must the verifier explain?} \\
+\midrule
+Read immediately & The lender is live. Was the call itself justified? \\
+Write through x, then read & The allocation exists. Is the old loan still usable? \\
+Return a pointer into a box & The owner drops the box. What is left to read? \\
+\bottomrule
+\end{tabularx}
+\end{Grid}
+
+\FootnoteText{Pages 2–5 develop the reasoning. Pages 6–8 distinguish today's Verus syntax from the proposed contract language. Pages 9–10 trace the implementation and its actual diagnoses.}
+
+\Head{2}{The conversion}{Where did the lifetime requirement go?}
+
+\Lead{Read the first argument from the outside in. Its type proves something about the second argument, even though the function never reads the first.}
+
+\begin{Code}
+fn lifetime_translator<'out, 'inp, T>(
+    _proof: &'out &'inp (), val: &'inp T,
+) -> (r: &'out T)
+    ensures *r == *val,
+{ val }
+\end{Code}
+
+To use the outer reference throughout \id{'out}, the inner reference must live at least that long. Rust supplies the \href{https://doc.rust-lang.org/reference/trait-bounds.html#implied-bounds}{implied bound} \id{'inp: 'out}. Read this as “input outlives output.” It lets the provider return \id{val} for the promised duration.
+
+\Sub{Compare the pointer with its provider}
+
+Generalize page 1 slightly. Let the surrounding function choose \id{'long}. At each call through the pointer, the caller picks a new \id{'a}.
+
+\begin{Code}
+for<'a> fn(&'static &'static (), &'a u32) -> &'long u32
+\end{Code}
+
+Function inputs are \href{https://doc.rust-lang.org/reference/subtyping.html#variance}{contravariant}. The provider must accept the inputs offered by the pointer. The output goes the other way. It must meet the promise made to the caller.
+
+\begin{Grid}
+\begin{tabularx}{\linewidth}{@{}P{.23\linewidth}Y P{.32\linewidth}@{}}
+\toprule
+\THd{Position} & \THd{Reason} & \THd{Required relationship} \\
+\midrule
+Second input & The borrow can shorten to the provider's input. & \id{'a: 'inp} \\
+Provider body & The nested reference must be well formed. & \Bad{'inp: 'out} \\
+Result & The result must last for the promised lifetime. & \id{'out: 'long} \\
+\bottomrule
+\end{tabularx}
+\end{Grid}
+
+\begin{Code}
+'a  ──outlives──►  'inp  ──outlives──►  'out  ──outlives──►  'long
+                           missing premise
+\end{Code}
+
+Together these require \id{'a: 'long}. The two static references in the pointer's first argument give only \id{'static: 'static} as their internal relationship. They supply no such fact about \id{'a}.
+
+\textbf{On page 1}, \id{'long} is \id{'static}. A local \id{x} cannot satisfy that promise. A genuine identity function can instead expose \id{for<'a> fn(\&'a u32) -> \&'a u32}. Then read before overwriting \id{x}, or borrow again afterwards.
+
+\FootnoteText{This is the higher-ranked variant. The typed experiment checks the conversion with \id{rustc --emit=metadata}. No execution of a potentially invalid program is needed.}
+
+\Head{3}{Demonic loan monitoring}{Follow one loan at one byte}
+
+\Lead{Choose an arbitrary byte and loan before execution. Keep that choice fixed. The proof has to work for every choice, including the one that exposes the first illegal access. That universal obligation makes the choice demonic.}
+
+A byte is an allocation identity and an offset. A \textbf{tag} names a borrowing path. A \textbf{retag} gives a derived reference a fresh identity below its parent and performs the required creation access. Permissions vary by byte. A \textbf{protector} gives an argument extra protection for the duration of its call.
+
+\Sub{Choose byte zero of x and the loan W created by \id{\&x}}
+
+\begin{center}
+\begin{tikzpicture}[x=3.20cm,y=1cm,
+  node/.style={circle,draw=Rule,line width=.9pt,fill=white,minimum size=.92cm,
+    text=Ink,font=\sffamily\bfseries},
+  note/.style={text=Muted,font=\sffamily\small,align=center}]
+  \foreach \x in {0,1,2,3}
+    \draw[Muted,-{Stealth[length=2.1mm]}] (\x+.15,0)--(\x+.845,0);
+  \node[node] at (0,0) {X};
+  \node[node,fill=Teal,draw=Teal,text=white] at (1,0) {W};
+  \node[node,fill=Tint,draw=Teal] at (2,0) {A};
+  \node[node] at (3,0) {R};
+  \node[node] at (4,0) {D};
+  \node[note] at (0,-.81) {Owner};
+  \node[note] at (1,-.81) {Shared loan};
+  \node[note] at (2,-.81) {Argument};
+  \node[note] at (3,-.81) {Return place};
+  \node[note] at (4,-.81) {Delivered to r};
+\end{tikzpicture}
+\end{center}
+
+Suppose the provider has proved that it forwards the argument. For each pointer, one ghost bit records whether its tag is W or descends from W. An access through such a pointer is \textbf{own} for W. An access through the owner X is \textbf{foreign} for W. The verifier needs the bit even when two pointers denote equal values.
+
+\begin{Code}
+child.under_W = parent.under_W || (child.tag == W)
+\end{Code}
+
+\begin{Grid}
+\begin{tabularx}{\linewidth}{@{}P{.24\linewidth}P{.20\linewidth}Y@{}}
+\toprule
+\THd{Event} & \THd{W at byte zero} & \THd{Why} \\
+\midrule
+Borrow \id{\&x} & Frozen & A shared loan allows own reads. \\
+Enter the call & Frozen & A is a protected child. Its creation read is own. \\
+Return and deliver & Frozen & A's protection ends. D still descends from W. \\
+Store \id{x = 6} & Disabled & A foreign write disables this unprotected loan. \\
+Read \id{*r} & \Bad{Forbidden} & D needs an own read through a disabled W. \\
+\bottomrule
+\end{tabularx}
+\end{Grid}
+
+Remove the store and W stays Frozen, so this read passes. Writing 5 back instead of 6 would still disable W. The permission depends on the access history.
+
+\Sub{A proof for every watch}
+
+The verifier can reason symbolically about one tuple (allocation, byte, W, T). It must prove the guard at every step for all such tuples. Any failing witness refutes that proof. The selected tuple never changes, even across a call. The second tag T handles the next example.
+
+\FootnoteText{Model scope. These are ordinary bytes in a \href{https://plf.inf.ethz.ch/research/pldi25-tree-borrows.html}{Tree Borrows} model. Bounds still need a whole-access check. In Verus, a tracked resource can independently be required to authorize the operation.}
+
+\Head{4}{Protectors and retags}{Why a call can invalidate another loan}
+
+\Lead{A protector lasts for one invocation. Moving a write from just before return to just after it can change the verdict even when the stored value stays the same.}
+
+\Sub{During the call}
+
+Imagine two paths to one scalar. The callee receives a mutable argument M and a shared argument S. Each argument gets a fresh tag on entry. A mutable tag begins \textbf{Reserved}. An own write would normally make it \textbf{Active}.
+
+\begin{Grid}
+\begin{tabularx}{\linewidth}{@{}P{.33\linewidth}Y@{}}
+\toprule
+\THd{Event} & \THd{What happens to M?} \\
+\midrule
+Retag the mutable argument & M is Reserved and protected. \\
+Retag the shared argument & Creating S reads the scalar through a different path. M becomes Reserved Conflicted. \\
+Read through S & The conflict remains. The value is still 7. \\
+\bottomrule
+\end{tabularx}
+\end{Grid}
+
+\Bad{Write inside.} Writing 7 through M would activate a protected, conflicted reservation. The write itself is forbidden.
+
+\textbf{Write after return.} Instead return a descendant of M without writing. Both argument end accesses are reads. Clearing the protectors allows a later write through that descendant. It disables S, which is never used again.
+
+\Sub{At return}
+
+Now consider a different example with two bytes. A protected argument T touches byte 1. Later the callee creates a sibling W at byte 0. In this model W has a latent reservation at byte 1. Its raw pointer will try to write there after return.
+
+\begin{Grid}
+\begin{tabularx}{\linewidth}{@{}P{.39\linewidth}Y Y@{}}
+\toprule
+\THd{At byte 1} & \THd{T only reads 7} & \THd{T writes 7 back} \\
+\midrule
+W just before return & Reserved & Reserved \\
+End access from T & Foreign read & Foreign write \\
+W after release & Reserved & Disabled \\
+Write through W & \textbf{Allowed} & \Bad{Forbidden} \\
+\bottomrule
+\end{tabularx}
+\end{Grid}
+
+No second value store occurs at release. The implicit access changes permissions. W was born after T's write, so W alone cannot distinguish the histories. Monitoring a possible T and its strongest access supplies the missing witness.
+
+\FootnoteText{Both comparisons were replayed under Miri Tree Borrows. The second is a model-specific experiment outside the initial reference span. See \id{examples/end\_access.rs} and the \Fixture{composed/miri/composed_miri}{plain Rust mirror}.}
+
+\Head{5}{Function-pointer contracts}{What changed at the watched byte?}
+
+\Lead{An indirect call hides the implementation. Give the callee the caller's fixed watch and ask for every state in which that watch could come back.}
+
+Consider a provider that always returns its first argument. The second argument points into a different allocation. Writing the old value back preserves both value postconditions.
+
+\begin{Code}
+fn observe<'a>(x: &'a u32, y: &mut u32, write_back: bool)
+    -> (r: &'a u32)
+    ensures *r == *x, *final(y) == *old(y),
+{
+    let saved = *y;
+    if write_back { *y = saved; }
+    x
+}
+\end{Code}
+
+Choose a byte of \id{y}. Let W be an unprotected mutable ancestor of the argument, initially \textbf{Reserved}. An own read can leave the reservation in place. The first own write activates it.
+
+\begin{Grid}
+\begin{tabularx}{\linewidth}{@{}P{.19\linewidth}P{.22\linewidth}P{.23\linewidth}Y@{}}
+\toprule
+\THd{Branch} & \THd{Result path} & \THd{Final value of y} & \THd{Permission of W} \\
+\midrule
+Read only & Below x & Unchanged & Reserved \\
+Write back & Below x & Unchanged & Active \\
+\bottomrule
+\end{tabularx}
+\end{Grid}
+
+The difference matters. A later foreign read can freeze Active but leave Reserved intact. A subsequent write through W then fails only on the write-back path, assuming the other guards hold.
+
+\Sub{One outcome for the whole call}
+
+A \textbf{function-pointer contract} tells callers when the pointer may be called and what every normal return guarantees. In the design, the input includes ordinary values, tracked permissions, pointer tags and the incoming monitor. The provider proves safety and covers every possible outcome.
+
+\begin{Code}
+outcome = (result, changed values, returned resources,
+           result tags, retained dependencies, outgoing monitor)
+\end{Code}
+
+The result path might derive from an input, refer to an existing static, or start in a fresh allocation. Pick the path and the monitor update from the \emph{same} allowed outcome. Even a discarded result leaves the effects of the call behind.
+
+\Sub{Where the universal choice matters}
+
+The caller must handle every allowed outcome at every watch. If it needs \id{*final(y) == *old(y)}, publish this unconditionally. Saying it only when the watch points at \id{y} leaves other watches free to forget it.
+
+\FootnoteText{The Verus lemma \id{watch\_y} checks the two permission outcomes for the scalar transition. Proving that the full body of \id{observe} implements a published loan effect remains open.}
+
+\Head{6}{Surface syntax\quad / \quad supported today}{What can a Verus author write?}
+
+\Lead{Start with the callable's existing contract. The syntax below works in the experimental fork. The proof for an indirect read also needs loan information.}
+
+\Sub{1. Require a legal call and forward the result relation}
+
+\begin{Code}
+fn apply_once<F: FnOnce(u64) -> u64>(f: F, x: u64) -> (r: u64)
+    requires f.requires((x,)),
+    ensures f.ensures((x,), r),
+{ f(x) }
+\end{Code}
+
+\id{(x,)} is a one-argument tuple. The predicates refer to the callable's contract without executing it. They also work for \id{Fn} and \id{FnMut} bounds. For a client that needs exactly 6 on input 5, require that \emph{every} allowed answer is 6, together with permission to call.
+
+\begin{Code}
+requires
+    f.requires((5u64,)),
+    forall|y: u64| f.ensures((5u64,), y) ==> y == 6,
+\end{Code}
+
+\Sub{2. Read a reference returned by a pointer}
+
+\begin{Code}
+fn apply(f: fn(&u32) -> &u32, x: &u32) -> u32
+    requires f.requires((x,)),
+{
+    let r = f(x);
+    *r
+}
+\end{Code}
+
+The \Fixture{acceptance/apply_opaque_v2}{opaque callback experiment} verifies the read using a restricted interface that allows forwarding or returning a static. The fork supplies a joint tag and monitor update. The ordinary \id{requires} clause alone implies neither origin. The caller of \id{apply} still lacks its own complete loan proof.
+
+\Sub{3. Carry readability around a loop}
+
+\begin{Code}
+while i < 2
+    invariant i <= 2, readable(r),
+    decreases 2 - i,
+{ let v = *r; i += 1; }
+\end{Code}
+
+This verified loop follows a direct forwarding call. Import \id{readable} from \id{vstd::loans}. The checker accepts positive conjuncts such as \id{readable}, \id{writable} and \id{below} at supported assertions and invariants. It rejects \id{!readable(r)} here and \id{ensures readable(r)} on this provider. Selected public span equalities already work.
+
+\FootnoteText{The ordinary predicates lower to \id{call\_requires} and \id{call\_ensures}. General effect contracts for stateful captures and arbitrary callback types remain open.}
+
+\Head{7}{Surface syntax\quad / \quad proposed}{What must a pointer carry?}
+
+\Lead{Infer an effect from a checked body when possible. Let the author name a stronger interface when a client needs a particular result path or frame guarantee.}
+
+\Bad{Design sketch.} The following declarations are proposed syntax. The current fork cannot verify these annotations.
+
+\begin{Code}
+#[verifier::call_contract]
+fn ForwardU32<'a>(x: &'a u32) -> (r: &'a u32)
+    ensures
+        *r == *x,
+        loans::span(r) == loans::span(x),
+        loans::below(r, x),
+        loans::readable(r);
+
+fn use_forward<'a>(f: fn(&u32) -> &u32, x: &'a u32) -> (r: &'a u32)
+    requires f.requires((x,)), loans::refines(f, ForwardU32),
+    ensures loans::below(r, x),
+{ f(x) }
+\end{Code}
+
+Equal spans say where the bytes are. \id{below} adds ancestry. The provider must also prove the incoming requirements and the complete transition of the watch. An omitted effect cannot silently mean “unchanged.”
+
+\Sub{Coercion requires two proofs}
+
+Let K be the actual provider and C the contract advertised by a pointer. Check both implications under the lifetime substitution, for every admitted input and watch.
+
+\begin{Code}
+C.pre(input)                        => K.pre(input)
+C.pre(input) && K.post(input, out)  => C.post(input, out)
+\end{Code}
+
+A provider returning a static may satisfy the weaker consumer on page 6. It cannot promise \id{below(r, x)} for arbitrary inputs. That fails the second test. The lifetime hole on page 2 fails the first.
+
+\Sub{What may a checked caller assume?}
+
+Suppose an external getter promises only that its result is callable on all arguments. Its author must honor the complete trusted interface. A checked caller still needs evidence before treating the returned pointer as \id{ForwardU32}. A perfectly legal constant provider would refute that stronger guarantee.
+
+\FootnoteText{The author of \id{external\_body} is responsible for the excluded implementation. Every checked conversion, assignment, export and call must preserve the interface on which clients rely.}
+
+\Head{8}{Deferred obligations}{What if the conversion cannot prove it?}
+
+\Lead{A pointer can be useful with a narrower contract. Retain a missing condition on the pointer and prove it each time the pointer is called.}
+
+\Sub{One bound, many calls}
+
+\Bad{Proposed syntax.} Keep the missing premise with its binder. For a captured result lifetime \id{'env}, the intended restriction could be written as follows.
+
+\begin{Code}
+#[verifier::call_requires(for<'a> loans::outlives::<'a, 'env>())]
+let f: for<'a> fn(&'static &'static (), &'a T) -> &'env T
+    = lifetime_translator;
+\end{Code}
+
+Copies, branches and imports must preserve it. Each call must prove it again, even if the result is discarded. A short use by itself cannot establish \id{'a: 'static}. Supporting a shorter duration requires a separate proof that the provider and all uses respect that duration.
+
+\Sub{Two obligations can coexist with one return origin}
+
+\begin{Code}
+fn project<'o, 'l, 'r>(
+    _pl: &'o &'l (), _pr: &'o &'r (),
+    _right: &'r u32, left: &'l u32,
+) -> &'o u32 { left }
+
+let f: for<'a, 'b> fn(
+    &'static &'static (), &'static &'static (), &'b u32, &'a u32,
+) -> &'static u32 = project;
+\end{Code}
+
+Both nested parameters supply assumptions. After conversion the two obligations are \id{'a: 'static} and \id{'b: 'static}. Yet every result comes from \id{left}. Passing two genuine static borrows satisfies both. With only the left one static, the second obligation is still outstanding, even if we ignore the result.
+
+The fork currently stops at the conversion. It interprets two input indices as two result sources. The remedy is to represent the set of conditions separately from the provider's origin proof.
+
+\Sub{Nested binders have separate scopes}
+
+\begin{Code}
+for<'a> fn(&'static &'static (), &'a u32,
+           for<'b> fn(&'b u32) -> &'b u32) -> &'static u32
+\end{Code}
+
+Here the outer call picks \id{'a}. A call of the callback picks \id{'b}. Both may occupy slot zero in their own binder. Mapping by slot alone could put an outer restriction on the inner call. The current mapper rejects the nested shape.
+
+\FootnoteText{The short-use question is distinct. A reference read before a local dies can still have been produced by a call whose provider needed a longer lifetime.}
+
+\Head{9}{Inside the implementation}{From an indirect call to a solver check}
+
+\Lead{Follow a supported call through three representations. The useful evidence is the assertion about the access and the origin of its inputs.}
+
+\begin{Code}
+let x = 1u32;
+let f: fn(&u32) -> &u32 = first;
+let r = f(&x);
+*r
+\end{Code}
+
+\Sub{VIR carries types and selected ghost state}
+
+The Verus intermediate representation (VIR) records the conversion and the possible provider. Here \id{first} returns its shared argument. Its proof establishes a tag and monitor transition. The loan pass applies that effect at the call and creates a fresh tag when delivering the result to \id{r}.
+
+\begin{Grid}
+\begin{tabularx}{\linewidth}{@{}P{.22\linewidth}P{.38\linewidth}Y@{}}
+\toprule
+\THd{Rust input} & \THd{Ordinary VIR form} & \THd{Observed AIR value sort} \\
+\midrule
+\id{\&u32} & Ref decoration on u32 & Integer \\
+\id{\&mut u32} & MutRef of u32 & Poly with mutable type \\
+\id{*mut u32} & Pointer primitive & Pointer to u32 \\
+\id{*const u32} & ConstPtr on the primitive & Same pointer sort \\
+\id{Box<u32>} & Box decoration on u32 & Integer \\
+\bottomrule
+\end{tabularx}
+\end{Grid}
+
+The value sort alone cannot tell which loan a particular value carries. The checker builds companion tags on supported paths. Our five identity functions get physical return instrumentation for the two references. Both raw pointers and the box report \id{parameter\_needs\_lowering}.
+
+\Sub{SST gives the check a place in the execution}
+
+The statement representation (SST) contains the assignments and proof obligations introduced by the loan pass. In simplified notation the caller performs the following steps.
+
+\begin{Code}
+tag_r = delivered_tag
+assert access_ok(monitor, tag_r, false)    // false means read
+monitor = after_access(monitor, tag_r, false)
+\end{Code}
+
+\Sub{AIR sends the obligation to the prover}
+
+In the solver-facing AIR, this assertion points to \id{*r}. Withholding the returned-tag guarantee in control mode C breaks delivery and cleanup. That tells us the proof actually used the guarantee.
+
+\FootnoteText{The \Fixture{acceptance/row2_pointer}{single-target fixture} and the type probes are separate experiments. Pages 1 and 10 concern a provider whose full return effect remains unproved.}
+
+\Head{10}{Results\quad / \quad reproduced on the fork}{Where the bad programs fail}
+
+\Lead{The same conversion can hide a stale borrow of live storage or let a reference escape after its storage is freed. The fork diagnoses these through different paths.}
+
+\Sub{Live storage, stale loan}
+
+Page 1 uses the written variant. In mode B the owner store disables W. The diagnostic lands at the dependent read. Removing just the store gives a passing example.
+
+\begin{Code}
+error: loan check: read must be permitted
+  --> exec_lender_written.rs:18:5
+18 |     *r
+   |     ^^
+\end{Code}
+
+\Sub{Freed storage}
+
+Wrap the conversion in \id{expand}, a function promising a result for any chosen output lifetime. Now choose \id{'static} and lend it the contents of a local box.
+
+\begin{Code}
+fn dangling() -> (r: &'static u32)
+    ensures *r == 7,
+{
+    let b = Box::new(7u32);
+    expand(&*b)
+}
+\end{Code}
+
+The box drops on return. The client later evaluates \id{*r}. A separate dependency check in B connects that read to the freed local and the lost bound. This diagnosis requires no execution of the invalid program.
+
+\begin{Grid}
+\begin{tabularx}{\linewidth}{@{}P{.28\linewidth}Y Y@{}}
+\toprule
+\THd{Checked program} & \THd{A · lifetime checking} & \THd{B · loan checking alone} \\
+\midrule
+\Fixture{dropped_bounds/exec_lender_live}{Immediate read} & Accepts & Accepts with a provider gap \\
+\Fixture{dropped_bounds/exec_lender_written}{Write then read} & Rejects \id{x = 6} on line 17 & Rejects \id{*r} on line 18 \\
+\Fixture{dropped_bounds/expand_fnptr}{Escape from the box} & Rejects the call on line 14 & Reports the read on line 30 \\
+\bottomrule
+\end{tabularx}
+\end{Grid}
+
+\Sub{The remaining proof obligation}
+
+Mode A uses rustc assistance. Mode B uses \id{--check-loans --no-lifetime}. B instruments both readers. Their provider has status \id{returned\_reference\_needs\_lowering}. The checker infers a return effect from a dependency and type information. As page 5 shows, the provider still owes a proof.
+
+\textbf{The soundness claim is conditional.} The Lean model proves that checking every fixed watch against verified summaries suffices for its full permission machine. It assumes correct events and ancestry. Connecting every Rust operation and call to those premises remains the compiler's job.
+
+\FootnoteText{Replay from \id{verus/source/} with \id{python3 docs/loans/check.py --all}. For the full argument, see chapters 9, 16, 19 and 23–26 of the companion book.}
+\end{document}
