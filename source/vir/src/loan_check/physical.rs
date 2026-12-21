@@ -3492,7 +3492,7 @@ pub(super) fn instrument(
         return flow::instrument(&mut frame, f, body, inputs, results)
             .ok_or_else(|| match &frame.missing_contract {
                 Some((fun, at)) => PhysicalCoverage::MissingCallContract {
-                    callee: crate::ast_util::fun_as_friendly_rust_name(fun), span: at.as_string.to_string(),
+                    callee: crate::ast_util::fun_as_friendly_rust_name(fun), span: at.clone(),
                 },
                 None => PhysicalCoverage::UnsupportedBody { span: body.span.as_string.to_string() },
             });
@@ -3502,7 +3502,7 @@ pub(super) fn instrument(
             .ok_or_else(|| match &frame.missing_contract {
                 Some((fun, span)) => PhysicalCoverage::MissingCallContract {
                     callee: crate::ast_util::fun_as_friendly_rust_name(fun),
-                    span: span.as_string.to_string(),
+                    span: span.clone(),
                 },
                 None => PhysicalCoverage::UnsupportedBody {
                     span: frame.first_pending.as_ref().unwrap_or(&body.span).as_string.to_string(),
@@ -3680,7 +3680,7 @@ pub(super) fn instrument(
         if let Some((fun, span)) = &frame.missing_contract {
             PhysicalCoverage::MissingCallContract {
                 callee: crate::ast_util::fun_as_friendly_rust_name(fun),
-                span: span.as_string.to_string(),
+                span: span.clone(),
             }
         } else {
             PhysicalCoverage::UnsupportedBody {

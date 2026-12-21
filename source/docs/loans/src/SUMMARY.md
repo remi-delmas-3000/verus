@@ -2,6 +2,8 @@
 
 [The last read](introduction.md)
 
+[Design decisions](decisions.md)
+
 # I. Tree Borrows
 
 - [Memory, pointers and provenance](01-tree-borrows/provenance.md)

@@ -1,9 +1,13 @@
 # Writing and diagnosing loan contracts
 
+Start with the [design decisions](src/decisions.md) for the implementation requirements and their regression cases.
+
 **Design proposal for the fork.** Only the first section describes current
 syntax. The examples marked *proposed* are decisions to test with authors
 and implementers before committing to syntax. None is an escape hatch
 from proving the stated fact.
+
+See the [Stage 2 representation decision and proposed primitives](LOAN-CONTRACTS.md). The examples below sketch author intent. Exact names and signatures remain provisional.
 
 ## What works in this checkout
 

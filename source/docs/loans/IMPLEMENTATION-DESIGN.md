@@ -1,6 +1,8 @@
 # Loan checking for Verus: instrumentation design
 
-**Implementation priority.** [Stage 2 of the roadmap](ROADMAP.md) focuses on modular verification of direct calls in Verus. The function-pointer design below belongs to Stage 3.
+Start with the [design decisions](src/decisions.md) for the implementation requirements and their regression cases.
+
+**Implementation priority.** [Stage 2 of the roadmap](ROADMAP.md) focuses on modular verification of direct calls in Verus. The next step is the [contract language and tag-bearing VIR wrappers](LOAN-CONTRACTS.md). The function-pointer design below belongs to Stage 3.
 
 ## Why an applier needs a polymorphic contract
 
@@ -211,10 +213,9 @@ A flag-disabled use, a direct observation in a standalone spec function, or a re
 Rules:
 
 * they appear only in `requires`, `ensures`, `invariant`, `assert` and proof code;
-* `readable`, `writable` and `below` are clauses, not Booleans: no negation, not under `||`, not on
-  the left of `==>` (one watch can permit what another forbids);
-* the author cannot assign the monitor or a tag;
-* the compiler checks positive conjuncts in body assertions and invariants. General formulas in exported contracts and lemmas still need a rule for where each watch is bound.
+* treat `readable`, `writable` and `below` as universal clauses. Apply the [two directions of the admission rule](src/06-verus/surface.md#which-formulas-survive-a-change-of-watch) before introducing a connective or binder;
+* the author cannot assign the monitor or a tag. Keep watch-dependent projections inside checked local relations;
+* the current checker accepts positive conjuncts in checked assertions and loop invariants. Implement exported clauses and shared guards as specified in [Stage 2](LOAN-CONTRACTS.md).
 
 The proposed gallery view asks the author to give the origin of a moving slice cursor:
 
@@ -238,6 +239,8 @@ exact-mode contracts. They have not been rewritten in it.
 
 ## Ghost representations
 
+Use the existing ghost `loans::Ptr` for the wrapper field. The [span, extent and slice metadata rules](LOAN-CONTRACTS.md#span-extent-and-slice-metadata) govern construction, projections and call boundaries. The sketch below shows the fields of that record.
+
 ```rust
 pub tracked struct Monitor {
     w: Loan, t: Loan,            // the watched loan and protector
@@ -249,7 +252,8 @@ pub tracked struct Monitor {
     tmade: bool, tprot: bool, tabove: bool, tcell: bool,
 }
 
-pub struct Tag {
+pub ghost struct Ptr {
+    tag: Loan,               // dynamic loan identity
     under: bool,                 // is w on my path
     under_t: bool,               // is t on my path
     alloc: Loan,                 // my allocation
@@ -292,7 +296,7 @@ and each carries a ghost tag.
 | `*mut T` | `(Typ Primitive (Primitive Ptr) (T))` | unchanged | the existing view (address, provenance, metadata), **`PtrTag`** |
 | `*const T` | `ConstPtr` decoration on the above | unchanged | the same |
 
-`PtrTag` returns a `loans::Tag` (Section "Ghost representations").
+`PtrTag` exposes an opaque `Tag` backed by the ghost `loans::Ptr`. Both raw pointer kinds keep their underlying VIR pointer and metadata inside the tagged wrapper.
 
 * **T1. Ghost.** The tag is erased. Exec code cannot read it. Spec code reads it only
   through `loans::tag(r)`, which becomes `PtrTag`.
@@ -307,14 +311,14 @@ and each carries a ghost tag.
   `MutRef` include the tags of the pointers stored in its pointee, so a pointer replaced
   through the outer reference reaches the owner with its tag. Checked by hand in source:
   `evidence/tbmon/nested/wrap_inst.rs`.
-* **T5. Lowering.** At the end of the pass the three types become library datatypes, and
+* **T5. Lowering.** At the end of the pass the wrappers become library datatypes, and
   the projections become field accesses. SST and AIR are unchanged.
 
 ```
-(Typ SharedRef T)                      -->  (Typ Datatype loans::S (T))      ; { value: T, tag: Tag }
-(Typ MutRef T)      with a tag         -->  (Typ Datatype loans::M (T))      ; { r: (Typ MutRef T), tag: Tag }
-(Typ BoxPtr T)                         -->  (Typ Datatype loans::B (T))      ; { value: T, tag: Tag }
-(Typ Primitive Ptr (T))  with a tag    -->  (Typ Datatype loans::P (T))      ; { ptr: (Typ Primitive Ptr (T)), tag: Tag }
+(Typ SharedRef T)                      -->  (Typ Datatype loans::S (T))      ; { value: T, tag: Ptr }
+(Typ MutRef T)      with a tag         -->  (Typ Datatype loans::M (T))      ; { r: (Typ MutRef T), tag: Ptr }
+(Typ BoxPtr T)                         -->  (Typ Datatype loans::B (T))      ; { value: T, tag: Ptr }
+(Typ Primitive Ptr (T))  with a tag    -->  (Typ Datatype loans::P (T))      ; { ptr: (Typ Primitive Ptr (T)), tag: Ptr }
 ```
 
 * **T6. Two equalities.**
@@ -325,8 +329,8 @@ and each carries a ghost tag.
     of a `MutRef`, the existing view of a raw pointer, and field by field for a datatype.
   * Exec `==` is the user's `PartialEq`. Tags are erased, so it cannot observe them; its
     specification is stated with source equality.
-  * *Tag-aware comparison* is written explicitly, `loans::tag(a) == loans::tag(b)`. No
-    second operator is added.
+  * Use `below` for ancestry and `span` or `extent` for geometry. Reject public equality
+    on opaque tags because the underlying record includes watch-dependent bits.
   * **(open)** Inside generic code, `==` at a type parameter is the solver's equality on
     the whole value. When the parameter is instantiated with a pointer type it compares
     tags. It is still a congruence, so generic lemmas stay true, but a caller who must
@@ -777,20 +781,8 @@ The initializer also supplies an origin when the author writes `let mut r = &mut
 A pointer stored in a field, an enum payload, a `Vec`, or behind another pointer must keep
 its tag.
 
-* The type of a stored reference is rewritten to a library wrapper:
+**Representation decision.** Extend VIR's existing mutable-reference wrapper with a `Tag` field alongside its current and future values. Introduce tag-bearing VIR wrappers for `&T`, `*mut T` and `*const T`. These compose through the existing struct and enum representations. Every raw pointer has a tag projection, including one derived directly from an owner. Preserve Rust layout and the existing meaning of `old` and `final`. See the [contract primitives and examples](LOAN-CONTRACTS.md).
 
-```rust
-pub struct M<'a, T> { r: &'a mut T, p: Tag }
-pub struct S<'a, T> { r: &'a T,     p: Tag }
-```
-
-* A `&mut` to a place that holds a wrapper has a current and a final value, as any `&mut`.
-  A pointer replaced through it reaches the owner of the place with its tag. Nothing else
-  is needed for nesting.
-* User specifications over a rewritten type get the projection to `r` inserted; `*x`,
-  `old(x)` and `final(x)` keep their meaning.
-* A raw pointer made from an allocation's owner needs no wrapper: its tag is a function of
-  the allocation. A raw pointer made from a reference carries that reference's tag.
 * Content that changes through a shared reference (cells) keeps its tags with the cell's
   permission token **(untested)**.
 

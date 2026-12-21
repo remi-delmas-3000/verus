@@ -458,16 +458,36 @@ pub(super) fn instrument_transfer(
     let s = &tail.span;
     let id = frame.temp("loan_transfer_value%");
     let mut after = Vec::new();
-    let leaves = locals.expression(frame, &mut run, tail, &mut out, &mut after)?;
+    // Rust can adjust a shared call result to &*temporary at a return.
+    // Keep the executable expression intact. For the proof, transfer the
+    // callee's tag through delivery and the reborrow before the return slot.
+    let call = super::super::returned_dependency::strip_resolve(tail);
+    let reborrowed_call = if projection.is_some()
+        && let ExprX::ReadPlace(place, kind) = &call.x
+        && matches!(frame.info.read_kind_finals.get(&kind.id), Some(ReadKind::ImmutBor))
+        && let PlaceX::DerefValue(ValueDeref::Shared, _, base) = &place.x
+        && let PlaceX::Temporary(inner) = &base.x
+        && matches!(&inner.x, ExprX::Call { target: CallTarget::Fun(CallTargetKind::Static, ..), .. })
+        && shared_return::elided(inner, frame.info)?.is_empty()
+    {
+        Some(inner)
+    } else { None };
+    let mut leaves = locals.expression(frame, &mut run, reborrowed_call.unwrap_or(tail), &mut out, &mut after)?;
     out.push(bind(s, id.clone(), tail.clone(), Mode::Exec));
     out.extend(after);
     let mut result_slots = results.clone();
     for slot in &mut result_slots {
         if slot.path.remove(0) != PathStep::Output { return None; }
     }
+    if let Some(source) = reborrowed_call {
+        if !matches!(leaves.as_slice(), [leaf] if leaf.kind == Kind::Shared && leaf.path.is_empty()) {
+            return None;
+        }
+        leaves = move_leaves(frame, &mut run, &source.span, &result_slots, leaves, &mut out)?;
+        leaves = move_leaves(frame, &mut run, &call.span, &result_slots, leaves, &mut out)?;
+    }
     let mut returned = move_leaves(frame, &mut run, s, &result_slots, leaves, &mut out)?;
     // Elided mutable reborrows happen after the operand they adjust.
-    let call = super::super::returned_dependency::strip_resolve(tail);
     for at in shared_return::elided(call, frame.info)?.iter()
         .chain(adjustments.into_iter().rev().flatten())
     {

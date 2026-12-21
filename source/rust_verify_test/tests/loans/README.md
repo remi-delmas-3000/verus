@@ -10,8 +10,9 @@ without notice. The design notes are in [`source/docs/loans/`](../../../docs/loa
 From `source/`:
 
 ```sh
-vargo test -p rust_verify_test --test loans                # 152 tests
-vargo test -p rust_verify_test --test loans -- --ignored   # 12 known gaps; each fails today
+vargo test -p rust_verify_test --test loans
+vargo test -p rust_verify_test --test loans -- --ignored
+vargo test -p rust_verify_test --test loans -- modular:: composed::protector_end
 ```
 
 With 8 test threads on a debug build the first command took 265 s (measured 2026-12-20).
@@ -40,16 +41,17 @@ status of every function outside vstd (`func-details[..].physical_loans.status` 
 the SST of a function: `acceptance::apply_opaque_v2` checks that the SST of `apply`, which
 sees only the callback interface of its pointer type, asserts "read must be permitted".
 
-The exit status alone is not a loan verdict. A function reported as `missing_call_contract`,
-`unsupported_body` or `*_needs_lowering` has no loan proof ("Read a failed check" in
-`VERUS-LOANS-USER-GUIDE.md`), and its run can succeed although the program has undefined
-behavior: `rules::v18a_inline_cast_if_stale` is such a case. The coverage lists pin these statuses, so
-a change in coverage fails the test.
+Check both the exit status and physical coverage. With `--check-loans --no-lifetime`,
+a selected caller with `missing_call_contract` now reports incomplete verification at the
+call site. A provider outside a partial selection needs a separately verified export.
+Other statuses such as `unsupported_body` and `*_needs_lowering` remain outside the
+physical proof even when ordinary verification succeeds.
 
 ## Layout
 
 | Module | Content |
 | --- | --- |
+| `modular.rs` | [Stage 2 direct-call tests](../../../docs/loans/STAGE-2.md) for imported effects, protector release, forwarding and discarded results. |
 | `acceptance.rs` | One-crate programs for loan effects carried through function pointers: a single target, a join, the opaque consumer `apply`, and their negative and control runs. |
 | `composed.rs` | Eight scenarios that pair safe and undefined-behavior functions differing in one statement, each exercising one Tree Borrows interaction; Miri gives the verdict of every function (below). |
 | `cross_crate.rs` | Provider, consumer and caller in separate crates; the provider built without `--check-loans`; a borrowed external_body provider; callers verified without the provider's source. |
@@ -87,7 +89,13 @@ miri --sysroot "$(cargo +nightly miri setup --print-sysroot)" --edition 2024 \
     -Zmiri-tree-borrows composed_miri.rs -- ub_write_then_read_in_loop 2
 ```
 
-Mode B against Miri, on the 23 functions (measured 2026-12-20):
+Current direct-call and local tests in `composed.rs` cover both branch forms, whole-record
+writes, loop reservations and protector release. The selected-function controls for these
+scenarios now run in the active suite, including `modular::selected_protector_end`.
+
+### Historical comparison with Miri (2026-12-20)
+
+The following table and discussion describe the original baseline for 23 functions.
 
 | Fixture | Functions | Same verdict, with a loan proof | Difference |
 | --- | --- | --- | --- |
@@ -117,9 +125,10 @@ verification-results line there, while `--output-json` reports 0 verified and 0 
 first error and its location agree. The 30 rule steps that the archive replayed on the same
 build agree in exit status, counts, coverage and every error.
 
-## Known gaps
+## Historical gap register
 
-Each test in `known_gaps.rs` is ignored and states the outcome the design requires.
+This table records the earlier outcomes. The remaining tests in `known_gaps.rs` are
+ignored by default. Some now pass and still need review of their proof coverage.
 
 | Test | Intended | Observed | Open item in `IMPLEMENTATION-DESIGN.md` |
 | --- | --- | --- | --- |

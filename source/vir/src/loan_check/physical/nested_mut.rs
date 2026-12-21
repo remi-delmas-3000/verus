@@ -110,7 +110,7 @@ pub(super) fn infer(
         if let Some((fun, span)) = scan.missing {
             return Err(PhysicalCoverage::MissingCallContract {
                 callee: crate::ast_util::fun_as_friendly_rust_name(&fun),
-                span: span.as_string.to_string(),
+                span: span.clone(),
             });
         }
         return Ok(None);

@@ -9,8 +9,8 @@
 //   ok_reads_then_write          no UB for every n
 //   ub_write_then_read_in_loop   UB at `*m = i` for n >= 2
 //
-// The checker rejects the first function today (known_gaps.rs). Without the loop, and without
-// the reads of `x`, it verifies.
+// Check both the whole fixture and the selected operation in composed.rs.
+// The selected safe case must have positive loan coverage.
 //
 // rustc's borrow check rejects the functions under `#[cfg(rustc_rejects)]`. The tests compile
 // them only with `--cfg rustc_rejects`.

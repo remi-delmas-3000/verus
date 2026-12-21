@@ -113,12 +113,15 @@ fn two_phase() {
         .check();
 }
 
-/// A field reborrow through `&mut Pair`, then a write through the parent to the same field,
-/// the other field, or the whole record. Mode B agrees with Miri on the field writes; the
-/// whole-record store is `unsupported_body`, so its undefined behavior has no loan proof
-/// (`known_gaps::gap_composed_record_write`).
+/// Sibling writes preserve the loan. Both same-field and whole-record writes invalidate it.
 #[test]
 fn field_parent() {
+    let covered = &[
+        ("main", "value_callee_preserves_monitor"),
+        ("ok_sibling_write", "local_frame_instrumented"),
+        ("ub_record_write", "local_frame_instrumented"),
+        ("ub_same_field_write", "local_frame_instrumented"),
+    ];
     case("composed_field_parent")
         .file("field_parent.rs", include_str!("fixtures/composed/field_parent.rs"))
         .step(
@@ -158,23 +161,32 @@ fn field_parent() {
             run(B, "field_parent.rs")
                 .args(&["--cfg", "rustc_rejects"])
                 .fails()
-                .counts(3, 1)
-                .errors(&[("loan check: write must be permitted", "field_parent.rs:42:5", "*ra")])
-                .coverage(&[
-                    ("main", "value_callee_preserves_monitor"),
-                    ("ok_sibling_write", "local_frame_instrumented"),
-                    ("ub_record_write", "unsupported_body"),
-                    ("ub_same_field_write", "local_frame_instrumented"),
-                ]),
+                .counts(2, 2)
+                .errors(&[
+                    ("loan check: write must be permitted", "field_parent.rs:42:5", "*ra"),
+                    ("loan check: write must be permitted", "field_parent.rs:52:5", "*ra"),
+                ])
+                .coverage(covered),
+        )
+        .step(
+            run(B, "field_parent.rs")
+                .args(&["--cfg", "rustc_rejects", "--verify-root", "--verify-function", "ub_record_write"])
+                .fails()
+                .counts(0, 1)
+                .errors(&[("loan check: write must be permitted", "field_parent.rs:52:5", "*ra")])
+                .coverage(covered),
         )
         .check();
 }
 
-/// A mutable loan carried through a loop that reads its owner. Mode B rejects the safe function
-/// at the write after the loop (`known_gaps::gap_composed_loop_reserved`). It rejects the unsafe
-/// one at the write Miri flags, and also at the owner read in the loop body.
+/// Owner reads preserve a reservation until the first write activates it.
 #[test]
 fn loop_reserved() {
+    let covered = &[
+        ("main", "value_callee_preserves_monitor"),
+        ("ok_reads_then_write", "local_frame_instrumented"),
+        ("ub_write_then_read_in_loop", "local_frame_instrumented"),
+    ];
     case("composed_loop_reserved")
         .file("loop_reserved.rs", include_str!("fixtures/composed/loop_reserved.rs"))
         .step(
@@ -200,27 +212,33 @@ fn loop_reserved() {
             run(B, "loop_reserved.rs")
                 .args(&["--cfg", "rustc_rejects"])
                 .fails()
-                .counts(3, 2)
+                .counts(3, 1)
                 .errors(&[
-                    ("loan check: write must be permitted", "loop_reserved.rs:36:5", "*m"),
                     ("loan check: write must be permitted", "loop_reserved.rs:51:9", "*m"),
                     ("loan check: read must be permitted", "loop_reserved.rs:52:13", "x"),
                 ])
-                .coverage(&[
-                    ("main", "value_callee_preserves_monitor"),
-                    ("ok_reads_then_write", "local_frame_instrumented"),
-                    ("ub_write_then_read_in_loop", "local_frame_instrumented"),
-                ]),
+                .coverage(covered),
+        )
+        .step(
+            run(B, "loop_reserved.rs")
+                .args(&["--cfg", "rustc_rejects", "--verify-root", "--verify-function", "ok_reads_then_write"])
+                .succeeds()
+                .counts(1, 0)
+                .coverage(covered),
         )
         .check();
 }
 
-/// A reference selected by a branch, and a write guarded by the same condition. With `r`
-/// assigned in each branch, mode B keeps the correlation: the safe function verifies and the
-/// unsafe one is rejected at `*r`. The `if` expression form is `unsupported_body`
-/// (`known_gaps::gap_composed_branch_if_expr`).
+/// Both branch forms must preserve which reference the write invalidates.
 #[test]
 fn branch_correlated() {
+    let covered = &[
+        ("main", "value_callee_preserves_monitor"),
+        ("ok_write_other", "local_frame_instrumented"),
+        ("ok_write_other_if_expr", "local_frame_instrumented"),
+        ("ub_write_selected", "local_frame_instrumented"),
+        ("ub_write_selected_if_expr", "local_frame_instrumented"),
+    ];
     case("composed_branch_correlated")
         .file("branch_correlated.rs", include_str!("fixtures/composed/branch_correlated.rs"))
         .step(
@@ -256,27 +274,33 @@ fn branch_correlated() {
             run(B, "branch_correlated.rs")
                 .args(&["--cfg", "rustc_rejects"])
                 .fails()
-                .counts(4, 1)
-                .errors(&[(
-                    "loan check: read must be permitted",
-                    "branch_correlated.rs:50:5",
-                    "*r",
-                )])
-                .coverage(&[
-                    ("main", "value_callee_preserves_monitor"),
-                    ("ok_write_other", "local_frame_instrumented"),
-                    ("ok_write_other_if_expr", "unsupported_body"),
-                    ("ub_write_selected", "local_frame_instrumented"),
-                    ("ub_write_selected_if_expr", "unsupported_body"),
-                ]),
+                .counts(3, 2)
+                .errors(&[
+                    ("loan check: read must be permitted", "branch_correlated.rs:50:5", "*r"),
+                    ("loan check: read must be permitted", "branch_correlated.rs:72:5", "*r"),
+                ])
+                .coverage(covered),
+        )
+        .step(
+            run(B, "branch_correlated.rs")
+                .args(&["--cfg", "rustc_rejects", "--verify-root", "--verify-function", "ok_write_other_if_expr"])
+                .succeeds()
+                .counts(1, 0)
+                .coverage(covered),
+        )
+        .step(
+            run(B, "branch_correlated.rs")
+                .args(&["--cfg", "rustc_rejects", "--verify-root", "--verify-function", "ub_write_selected_if_expr"])
+                .fails()
+                .counts(0, 1)
+                .errors(&[("loan check: read must be permitted", "branch_correlated.rs:72:5", "*r")])
+                .coverage(covered),
         )
         .check();
 }
 
-/// A protected mutable argument and a shared argument to the same place. The helpers report
-/// `returned_reference_needs_lowering` and their callers `missing_call_contract`, so mode B
-/// succeeds although `ub_write_during_call` has undefined behavior
-/// (`known_gaps::gap_composed_protector_end`).
+/// The provider summary must distinguish a write after release from a
+/// conflict during the call. Selected-function checks live in modular.rs.
 #[test]
 fn protector_end() {
     case("composed_protector_end")
@@ -303,14 +327,22 @@ fn protector_end() {
         .step(
             run(B, "protector_end.rs")
                 .args(&["--cfg", "rustc_rejects"])
-                .succeeds()
-                .counts(5, 0)
+                .fails()
+                .counts(4, 1)
+                .errors(&[
+                    (
+                        "loan check: the caller must establish the protected arguments and ordered accesses",
+                        "protector_end.rs:44:13",
+                        "keep_write(&mut x, &x)",
+                    ),
+                    ("loan check: write must be permitted", "protector_end.rs:45:5", "*r"),
+                ])
                 .coverage(&[
-                    ("keep", "returned_reference_needs_lowering"),
-                    ("keep_write", "returned_reference_needs_lowering"),
+                    ("keep", "parameter_return_instrumented"),
+                    ("keep_write", "parameter_return_instrumented"),
                     ("main", "value_callee_preserves_monitor"),
-                    ("ok_write_after_return", "missing_call_contract"),
-                    ("ub_write_during_call", "missing_call_contract"),
+                    ("ok_write_after_return", "local_frame_instrumented"),
+                    ("ub_write_during_call", "local_frame_instrumented"),
                 ]),
         )
         .check();

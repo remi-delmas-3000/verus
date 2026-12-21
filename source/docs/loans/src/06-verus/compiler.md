@@ -23,6 +23,30 @@ representation. AIR is the interface to automated reasoning. A message
 from an early VIR check and a failed solver obligation can point at the
 same line. Trace their origins separately.
 
+## How a slice keeps its allocation
+
+**Stage 2 target.** The ghost `Ptr` in each wrapper carries the loan,
+the watched ancestry bits and two byte intervals in the same allocation.
+The span describes the referent. The extent describes the allocation.
+Consider a standalone array `a = [10u32, 20, 30, 40]` with base zero.
+
+| Expression | Count | Span | Extent |
+|---|---|---|---|
+| `s = &a[..]` | 4 | `[0,16)` | `[0,16)` |
+| `t = &s[1..3]` | 2 | `[4,12)` | `[0,16)` |
+| `u = &t[1..]` | 1 | `[8,12)` | `[0,16)` |
+
+The second projection starts four bytes into t. Resetting its base to
+zero would check the wrong bytes. Shrinking the extent to match t would
+lose the allocation bounds. Even `&a[2]` needs its offset and extent
+from the place, since `u32` supplies only the width.
+
+Keep the slice length in the value's metadata. Check that the cached
+span width equals the length times the element size. For zero-sized
+elements every length gives zero bytes, so check indices against the
+count independently. Preserve the count through a call or a stored
+reference. Reading raw slice metadata requires no pointee access.
+
 ## Three paths through one call syntax
 
 **Traced pointer.** For supported immutable sources `plain_sources`

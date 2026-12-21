@@ -1473,7 +1473,7 @@ fn mutants_gen_use_m_bump_stale() {
                     ("expand_mut", "generic_argument_return_instrumented"),
                     ("m_bump_stale", "mutable_frame_body_instrumented"),
                     ("main", "value_callee_preserves_monitor"),
-                    ("use_m_bump_stale", "missing_call_contract"),
+                    ("use_m_bump_stale", "local_frame_instrumented"),
                 ]),
         )
         .check();
@@ -1725,11 +1725,8 @@ fn shapes_gen_use_counter() {
     case("shapes_gen__use_counter")
         .file("shapes_gen__use_counter.rs", include_str!("fixtures/gallery/shapes_gen__use_counter.rs"))
         .step(run(L, "shapes_gen__use_counter.rs").lib()
-        .fails()
-        .counts(2, 1)
-        .errors(&[
-            ("function body check: resource limit (rlimit) exceeded; consider rerunning with `--profile` for more details", "shapes_gen__use_counter.rs:27:1", "fn use_counter() -> (v: u32"),
-        ])
+        .succeeds()
+        .counts(3, 0)
         .coverage(&[
             ("main", "value_callee_preserves_monitor"),
             ("tick", "stored_record_callee_instrumented"),

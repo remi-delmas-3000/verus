@@ -1,5 +1,7 @@
 # Loan checker regression status · 2026-12-21
 
+> This is the historical baseline. See the [Stage 2 results](STAGE-2.md) for the follow-up run and the seven reconciled mismatches.
+
 Here are all 36 mismatches, grouped by test family. **Expected** means what the regression test currently asserts, which may differ from what we ultimately want the verifier to do.
 
 - 🟢 Appears to be an improvement.

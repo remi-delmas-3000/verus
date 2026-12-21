@@ -1,5 +1,9 @@
 # Verus loan checker handover · 2026-12-21
 
+Start with the [design decisions](src/decisions.md) for the implementation requirements and their regression cases.
+
+> **Stage 2 update.** The [direct-call tests and proof trace](STAGE-2.md) supersede the protector investigation below. Start there for current reproduction commands. Next implement the [contract language and VIR wrappers](LOAN-CONTRACTS.md). Reuse ghost `Ptr` and start with the [slice invariants and regression pairs](LOAN-CONTRACTS.md#span-extent-and-slice-metadata). Use paired regressions for correspondence evidence now. Port the generic Lean proofs to VIR and SST semantics later. The remainder records the baseline before this work.
+
 **Focus the next implementation work on Stage 2, modular verification of direct calls.** Start by investigating why selecting a caller changes loan coverage in `protector_end`. Preserve the full three-stage design. Leave function-pointer coercions, contract inference and polymorphic appliers for Stage 3.
 
 ## Checkout and evidence

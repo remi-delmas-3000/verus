@@ -15,4 +15,5 @@ mod dropped_bounds;
 mod gallery;
 mod interactions;
 mod known_gaps;
+mod modular;
 mod rules;

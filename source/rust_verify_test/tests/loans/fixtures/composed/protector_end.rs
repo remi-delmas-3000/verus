@@ -10,7 +10,7 @@
 //   ok_write_after_return   no UB
 //   ub_write_during_call    UB at the write `*m = v` in `keep_write`
 //
-// The checker has no rule yet for a function that returns its mutable argument (known_gaps.rs).
+// Whole-crate verification derives both effects. Selected callers need verified dependencies.
 //
 // rustc's borrow check rejects the functions under `#[cfg(rustc_rejects)]`. The tests compile
 // them only with `--cfg rustc_rejects`.

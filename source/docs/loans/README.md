@@ -1,5 +1,7 @@
 # Loan checker design notes (experimental feature)
 
+Start with the [design decisions](src/decisions.md) for the implementation requirements and their regression cases.
+
 **Implementation priority.** [Stage 2 of the roadmap](ROADMAP.md) focuses on modular verification of direct calls in Verus. The function-pointer design below belongs to Stage 3.
 
 ## Verifying Rust Aliasing and Higher-Order Functions through Demonic Loan Monitoring

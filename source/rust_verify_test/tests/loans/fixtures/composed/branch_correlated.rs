@@ -9,7 +9,7 @@
 //   ok_write_other, ok_write_other_if_expr         no UB for either c
 //   ub_write_selected, ub_write_selected_if_expr   UB at `*r` for c = true
 //
-// The checker has no rule yet for the `if` expression form (known_gaps.rs).
+// Check both the whole fixture and the selected operation in composed.rs.
 //
 // rustc's borrow check rejects the functions under `#[cfg(rustc_rejects)]`. The tests compile
 // them only with `--cfg rustc_rejects`.

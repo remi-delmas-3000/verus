@@ -2256,7 +2256,16 @@ impl Verifier {
                 let thread_krate = krate.clone(); // is an Arc<T>
 
                 let worker_sender = sender.clone();
-                let worker = std::thread::spawn(move || {
+                // Debug builds recursively traverse the expanded monitor proof.
+                // Match vargo's worker stack for standalone loan verification,
+                // respecting an explicit stack setting from the caller.
+                let mut builder = std::thread::Builder::new();
+                if cfg!(debug_assertions) && self.args.check_loans
+                    && std::env::var_os("RUST_MIN_STACK").is_none()
+                {
+                    builder = builder.stack_size(20 * 1024 * 1024);
+                }
+                let worker = builder.spawn(move || {
                     let r = std::panic::catch_unwind(|| {
                         let mut completed_tasks: Vec<Result<GlobalCtx, ()>> = Vec::new();
                         loop {
@@ -2294,7 +2303,7 @@ impl Verifier {
                             panic!("worker thread panicked");
                         }
                     }
-                });
+                }).expect("failed to spawn verification worker");
                 workers.push(worker);
             }
 
@@ -2952,6 +2961,31 @@ impl Verifier {
 
         let user_filter =
             UserFilter::from_args(&self.args, &local_crate).map_err(map_err_diagnostics)?;
+        // Without rustc lifetime checking, a missing callee effect leaves the
+        // caller's ordinary verification body with no physical obligations.
+        // Never count that as success. A partial run cannot assume local
+        // providers it did not verify. Only diagnose the selected callers.
+        if self.args.check_loans && self.args.no_lifetime && !self.args.no_verify {
+            let details = self.func_details.lock().unwrap();
+            let mut errors = Vec::new();
+            for f in &local_crate.functions {
+                let selected = match &user_filter {
+                    UserFilter::Modules(modules) => f.x.owning_module.as_ref()
+                        .is_some_and(|m| modules.contains(&m.segments)),
+                    _ => user_filter.includes_function(&f.x.name),
+                };
+                if selected && let Some(vir::loan_check::PhysicalCoverage::MissingCallContract {
+                    callee, span,
+                }) = details.get(&f.x.name).and_then(|d| d.physical_loans.as_ref()) {
+                    errors.push(vir::messages::error(span, format!(
+                        "loan check: incomplete verification: no verified loan effect for `{callee}`. Verify the full crate or import a checked provider contract."
+                    )));
+                }
+            }
+            if !errors.is_empty() {
+                return Err(map_errs_diagnostics(errors));
+            }
+        }
         self.user_filter = Some(user_filter);
 
         if self.args.check_api_safety {

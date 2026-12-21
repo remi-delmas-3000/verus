@@ -1,7 +1,7 @@
 # Demonic loan monitoring in three stages
 
 **Next implementation target — Stage 2, modular verification of direct calls in Verus.**
-Start with a known callee and prove that an isolated caller can use its exported loan effect. Keep the whole-program model as a reference. Preserve the higher-order design for Stage 3. This roadmap sets the order of work. The [requirements](FPC-DLM-REQUIREMENTS.md) still govern the claims we make.
+The [first direct-call experiments](STAGE-2.md) established a limited baseline. Next implement the [common contract language and VIR wrappers](LOAN-CONTRACTS.md). Use regression evidence now and defer the Lean semantics of VIR and SST. Keep the whole-program model as a reference. Preserve the higher-order design for Stage 3. This roadmap sets the order of work. The [requirements](FPC-DLM-REQUIREMENTS.md) still govern the claims we make.
 
 | Stage | What the verifier knows at a call | Question to settle |
 | --- | --- | --- |
@@ -33,6 +33,8 @@ For each operation needed by Stage 2, keep a whole-body example and a conflictin
 [ModularLoans.lean](lean/ModularLoans.lean) defines provider implementation and composition. [Protectors.lean](lean/Protectors.lean) proves `modular_sound` from verified providers and a checked caller for its modeled operations. For the native checker, document how initial states, events and summaries correspond to that model. Use reverse refinement for claims of exactness via `modular_exact`. A conservative summary may be sound and still reject a safe caller. Agreement about shared outputs alone cannot establish exactness.
 
 ### First implementation milestone
+
+[Stage 2 experiments and proof trace](STAGE-2.md) records the supported direct-call cases and remaining limits.
 
 Build a small direct-call regression group. Keep the existing mixed suite as a regression baseline. The following are **acceptance targets**, not reported passes.
 

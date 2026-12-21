@@ -68,6 +68,11 @@ impl LoanSite {
     }
 }
 
+// Keep the JSON coverage format while retaining the source location for diagnostics.
+fn serialize_call_span<S: serde::Serializer>(span: &Span, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&span.as_string)
+}
+
 /// Describes instrumentation coverage separately from the SMT verdict.
 #[derive(Clone, serde::Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -102,7 +107,11 @@ pub enum PhysicalCoverage {
     ScalarIdentity,
     ParameterNeedsLowering,
     ReturnedReferenceNeedsLowering,
-    MissingCallContract { callee: String, span: String },
+    MissingCallContract {
+        callee: String,
+        #[serde(serialize_with = "serialize_call_span")]
+        span: Span,
+    },
     UnsupportedBody { span: String },
     ModelUnavailable,
     ProofBody,
@@ -119,7 +128,7 @@ impl PhysicalCoverage {
             Self::ValueCalleePreservesMonitor => "the body only preserves the monitor".into(),
             Self::ParameterNeedsLowering => "a parameter needs lowering".into(),
             Self::ReturnedReferenceNeedsLowering => "the returned reference needs lowering".into(),
-            Self::MissingCallContract { callee, span } => format!("no physical contract for `{callee}` at {span}"),
+            Self::MissingCallContract { callee, span } => format!("no physical contract for `{callee}` at {}", span.as_string),
             Self::UnsupportedBody { span } => format!("unsupported expression at {span}"),
             Self::ModelUnavailable => "the model is unavailable".into(),
             Self::ProofBody => "proof body".into(),

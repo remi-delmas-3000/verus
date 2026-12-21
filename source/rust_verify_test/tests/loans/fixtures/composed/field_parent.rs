@@ -10,7 +10,7 @@
 //   ub_same_field_write   UB at the write `*ra = 4`
 //   ub_record_write       UB at the write `*ra = 4`
 //
-// The checker has no rule yet for a whole-record store through a reference (known_gaps.rs).
+// Check both the whole fixture and the selected operation in composed.rs.
 //
 // rustc's borrow check rejects the functions under `#[cfg(rustc_rejects)]`. The tests compile
 // them only with `--cfg rustc_rejects`.
