@@ -164,6 +164,7 @@ pub fn check_context(f: &mut Function, enabled: bool) -> Result<(), VirErr> {
         return function_visitor_check(f, &mut |e| reject(e, message));
     }
     callable::extract(f)?;
+    public_spans::extract_entry(f)?;
     if let Some(body) = &f.x.body
         && has_observation(body)
     {

@@ -1952,6 +1952,9 @@ pub struct LoanCallableContract {
 
 #[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone)]
 pub struct LoanSignature {
+    /// Formal index of a declared pre-retag readable requirement. A declaration
+    /// never substitutes for a verified scalar_loan_effect.
+    pub readable_input: Option<usize>,
     /// Source clauses. Successful proof and trust status are separate.
     pub callable: Option<Arc<LoanCallableContract>>,
     /// Checked transfer of pointer leaves through by-value aggregates.

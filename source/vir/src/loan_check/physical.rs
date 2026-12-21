@@ -49,7 +49,11 @@ fn is_function_handle(t: &Typ) -> bool {
         if matches!(&**d, TypX::Dyn(path, ..) if *path == crate::ast::ClosureKind::Fn.trait_path()))
 }
 
+pub(super) const READ_ENTRY: &str =
+    "loan check: the caller must establish readable on the incoming argument";
+
 pub(super) struct Model {
+    pub(super) readable_inputs: HashMap<Fun, usize>,
     pub(super) spatial_posts: HashMap<Fun, public_spans::Contract>,
     operations: HashMap<String, (Fun, Typ)>,
     pub(super) effects: HashMap<Fun, ScalarLoanEffect>,
@@ -243,7 +247,11 @@ impl Model {
             let width = size(&f.x.outer_ret.x.typ)?;
             Some((f.x.name.clone(), Arc::new(LoanStatic { promoted: false, crate_id, item, width })))
         }).collect();
-        let mut model = Self { spatial_posts: HashMap::new(),
+        let mut model = Self {
+            readable_inputs: krate.functions.iter().filter_map(|f| {
+                Some((f.x.name.clone(), f.x.attrs.loan_signature.as_ref()?.readable_input?))
+            }).collect(),
+            spatial_posts: HashMap::new(),
             statics,
             public_bool_fields,
             stored_records,
@@ -802,6 +810,13 @@ impl Frame<'_> {
                 msg: Some(error(s, message)),
             },
         ))
+    }
+
+    fn check_readable_input(&self, s: &Span, fun: &Fun, parent: &Expr, out: &mut Vec<Stmt>) {
+        if self.model.readable_inputs.contains_key(fun) {
+            let query = surface::Observation::Permission(parent.clone(), false);
+            out.push(self.check(s, query.lower(self.model, s, &self.state(s)), READ_ENTRY.into()));
+        }
     }
 
     fn transition(&self, s: &Span, pre: Expr, post: Expr, operation: &str) -> Vec<Stmt> {
@@ -1671,7 +1686,7 @@ impl Frame<'_> {
         }
         self.readable_origins.clear();
         if let ScalarLoanAccess::ScalarFrame { mutable, statics, promoted } = &effect.access {
-            return scalar_frame::invoke(self, e, target, args, post_args,
+            return scalar_frame::invoke(self, e, fun, target, args, post_args,
                 &effect, *mutable, statics, *promoted);
         }
         if let ScalarLoanAccess::SharedProjection { inputs, sites, promoted, .. } = &effect.access {
@@ -1723,6 +1738,7 @@ impl Frame<'_> {
         }
         let s = &e.span;
         let parent = parent?;
+        self.check_readable_input(s, fun, &parent, &mut out);
         let name = self.name(s, &mut out);
         let return_names = shared_return::Names::new(s, self.model, &effect.access, |i| saved.get(i).cloned(), stored, |_| self.name(s, &mut out));
         out.push(self.check(
@@ -3296,6 +3312,13 @@ fn enter_parameter(
         expected_exit,
     });
     let m = frame.state(s);
+    if model.readable_inputs.contains_key(&f.x.name) {
+        // Prove the declared clause under the existing admission predicate.
+        // The body can use it without strengthening the public safety contract.
+        let query = surface::Observation::Permission(parent.clone(), false);
+        stmts.push(frame.check(s, query.lower(model, s, &m),
+            "loan check: the shared entry must imply the declared readable requirement".into()));
+    }
     stmts.push(bind(
         s,
         tag_name(&p.x.name),

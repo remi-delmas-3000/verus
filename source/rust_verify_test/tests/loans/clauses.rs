@@ -121,3 +121,77 @@ fn watch_discipline() {
     }
     test.check();
 }
+
+#[test]
+fn reader_entry() {
+    let supplied = "loan check: the shared entry must imply the declared readable requirement";
+    let required = "loan check: the caller must establish readable on the incoming argument";
+    let protect = "loan check: protected shared borrow must be permitted";
+    let release = "loan check: ending the argument protector must be permitted";
+    let post = "loan check: the callee must establish its monitor postcondition";
+    let borrow = "loan check: shared borrow must be permitted";
+    let invoke = "loan check: the call must establish the protected shared argument";
+    let alloc = "loan check: allocation must be permitted";
+    let free = "loan check: deallocation must be permitted";
+    case("loan_reader_entry")
+        .file("reader.rs", include_str!("fixtures/clauses/reader.rs"))
+        .file("reader_client.rs", include_str!("fixtures/clauses/reader_client.rs"))
+        .file("reader_forward.rs", include_str!("fixtures/clauses/reader_forward.rs"))
+        .file("reader_mixed.rs", include_str!("fixtures/clauses/reader_mixed.rs"))
+        .variant("reader_client.rs", "via.rs", &[
+            ("reader::read(&x)", "reader_forward::forward(&x)"),
+            ("reader::read(&y)", "reader_forward::forward(&y)"),
+        ])
+        .step(run(L, "reader.rs").lib().export().succeeds().counts(1, 0)
+            .coverage(&[("read", "shared_scalar_callee_instrumented")])
+            .sst("read", &[supplied, protect, "loan check: read must be permitted", release, post],
+                &["access_ok"]))
+        .step(run(B, "reader_client.rs").deps(&["reader"]).succeeds().counts(1, 0)
+            .coverage(&[("live", "local_frame_instrumented")])
+            .sst("live", &[alloc, alloc, borrow, borrow, required, invoke,
+                borrow, borrow, required, invoke, free, free], &["access_ok"]))
+        .step(run(B, "reader_client.rs").deps(&["reader"]).args(&["--cfg", "discard"])
+            .succeeds().counts(2, 0).coverage(&[
+                ("after_discard", "local_frame_instrumented"),
+                ("live", "local_frame_instrumented"),
+            ]).sst("after_discard",
+                &[alloc, borrow, borrow, required, invoke, "loan check: read must be permitted", free],
+                &["access_ok"]))
+        // The implicit reborrow of a stale actual fails before the call.
+        .step(run(B, "reader_client.rs").deps(&["reader"]).args(&["--cfg", "stale"])
+            .fails().counts(1, 1).errors(&[(
+                borrow, "reader_client.rs:16:18", "r",
+            )]))
+        .step(run(L, "reader_forward.rs").lib().export().deps(&["reader"])
+            .succeeds().counts(1, 0)
+            .coverage(&[("forward", "shared_frame_body_instrumented")]).sst("forward",
+                &[supplied, protect, borrow, required, invoke, release, post],
+                &["access_ok", "checked_read_borrow", "scalar_frame_post",
+                    "shared_frame_entry"]))
+        .step(run(B, "via.rs").deps(&["reader", "reader_forward"])
+            .args(&["-L", "dependency=."]).succeeds().counts(1, 0)
+            .coverage(&[("live", "local_frame_instrumented")]))
+        .step(run(L, "reader.rs").lib().args(&["--cfg", "bad"]).fails().no_counts()
+            .errors(&[("a loan precondition requires readable", "reader.rs:12:14", "loans::writable(p)")]))
+        .step(run(A, "reader_client.rs").deps(&["reader"]).succeeds().counts(1, 0))
+        // Splitting the spatial conjunct must preserve the ordinary one.
+        .step(run(L, "reader.rs").lib().export().args(&["--cfg", "mixed"]).succeeds().counts(2, 0))
+        .step(run(B, "reader_mixed.rs").deps(&["reader"]).fails().counts(0, 1)
+            .errors(&[("precondition not satisfied", "reader_mixed.rs:6:5", "reader::checked")]))
+        // A source declaration in an unverified export grants no effect.
+        .step(run(B, "reader.rs").lib().export().succeeds().counts(1, 0))
+        .step(run(B, "reader_client.rs").deps(&["reader"]).fails().no_counts().errors(&[(
+            "loan check: cannot establish readable", "reader_client.rs:7:13", "reader::read",
+        )]))
+        .check();
+}
+
+#[test]
+fn reader_boundary() {
+    case("loan_reader_boundary")
+        .file("reader_boundary.rs", include_str!("fixtures/clauses/reader_boundary.rs"))
+        .step(run(L, "reader_boundary.rs").succeeds().counts(2, 0))
+        .step(run(L, "reader_boundary.rs").args(&["--cfg", "wrong"]).fails().counts(1, 1)
+            .errors(&[("assertion failed", "reader_boundary.rs:25:12", "access_ok(dead, p, false)")]))
+        .check();
+}

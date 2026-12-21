@@ -57,7 +57,7 @@ physical proof even when ordinary verification succeeds.
 
 | Module | Content |
 | --- | --- |
-| `clauses.rs` | Provider and caller checks for public loan clauses, watch restrictions and mutable reservations. |
+| `clauses.rs` | Provider and caller checks for public loan clauses, shared reader requirements, watch restrictions and mutable reservations. |
 | `reference_values.rs` | Reference wrappers, nested values, geometry, raw casts and prophecy preservation. |
 | `modular.rs` | [Stage 2 direct-call tests](../../../docs/loans/README.md#modular-direct-calls) for imported effects, protector release, forwarding and discarded results. |
 | `acceptance.rs` | One-crate programs for loan effects carried through function pointers: a single target, a join, the opaque consumer `apply`, and their negative and control runs. |

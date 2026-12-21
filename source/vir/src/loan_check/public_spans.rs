@@ -6,7 +6,7 @@ use crate::ast_visitor::map_expr_visitor;
 
 /// Split mixed top-level conjunctions so ordinary Verus callers retain the
 /// functional conjuncts even when they do not consume the loan contract.
-pub fn take_spatial_ensures(f: &mut FunctionX) -> Exprs {
+fn take_spatial(clauses: &mut Exprs) -> Exprs {
     fn split(e: &Expr, value: &mut Vec<Expr>, spatial: &mut Vec<Expr>) {
         if !surface::has_observation(e) {
             value.push(e.clone());
@@ -19,15 +19,57 @@ pub fn take_spatial_ensures(f: &mut FunctionX) -> Exprs {
             spatial.push(e.clone());
         }
     }
-    if !f.ensure.0.iter().any(surface::has_observation) {
+    if !clauses.iter().any(surface::has_observation) {
         return Arc::new(vec![]);
     }
     let (mut value, mut spatial) = (Vec::new(), Vec::new());
-    for e in f.ensure.0.iter() {
+    for e in clauses.iter() {
         split(e, &mut value, &mut spatial);
     }
-    f.ensure.0 = Arc::new(value);
+    *clauses = Arc::new(value);
     Arc::new(spatial)
+}
+
+pub fn take_spatial_ensures(f: &mut FunctionX) -> Exprs {
+    take_spatial(&mut f.ensure.0)
+}
+
+/// A shared scalar retag already requires a readable incoming path. Only
+/// extract requirements that can be proved from that existing entry rule.
+/// Stronger requirements need a separate rule for unverified callers.
+pub(super) fn extract_entry(f: &mut Function) -> Result<(), VirErr> {
+    let clauses = take_spatial(&mut Arc::make_mut(f).x.require);
+    if clauses.is_empty() {
+        return Ok(());
+    }
+    let invalid = |s: &Span| error(s,
+        "a loan precondition requires readable(p) on a named shared scalar input of a checked direct scalar function");
+    let span = &clauses[0].span;
+    if !matches!(f.x.kind, FunctionKind::Static) || f.x.body.is_none()
+        || f.x.attrs.is_external_body || !f.x.typ_params.is_empty()
+        || !scalar(&f.x.outer_ret.x.typ) || f.x.outer_ret.x.mode != Mode::Exec
+    {
+        return Err(invalid(span));
+    }
+    let index = f.x.params.iter().position(|p| shared(&p.x.typ).is_some_and(scalar))
+        .ok_or_else(|| invalid(span))?;
+    if !f.x.params.iter().enumerate().all(|(i, p)|
+        p.x.mode == Mode::Exec && (i == index || scalar(&p.x.typ))) {
+        return Err(invalid(span));
+    }
+    let input = &f.x.params[index].x.name;
+    for clause in clauses.iter() {
+        surface::positive_clauses(clause)?;
+        let Some(surface::Observation::Permission((arg, t), false)) = surface::query(clause)
+            else { return Err(invalid(&clause.span)) };
+        if referent(arg, t, input, &f.x.inner_ret.x.name) != Some(input) {
+            return Err(invalid(&arg.span));
+        }
+    }
+    let attrs = Arc::make_mut(&mut Arc::make_mut(f).x.attrs);
+    let sig = attrs.loan_signature.as_mut().ok_or_else(|| invalid(span))?;
+    Arc::make_mut(sig).readable_input = Some(index);
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

@@ -32,7 +32,7 @@ pub(super) fn candidate(
 }
 
 pub(super) fn invoke(
-    frame: &mut Frame, e: &Expr, target: &CallTarget, args: &Exprs, post_args: &Option<Expr>,
+    frame: &mut Frame, e: &Expr, fun: &Fun, target: &CallTarget, args: &Exprs, post_args: &Option<Expr>,
     effect: &ScalarLoanEffect, mutable: bool, statics: &[Arc<LoanStatic>], promoted: bool,
 ) -> Option<Expr> {
     // The outermost activation owns this key supply. An already private
@@ -62,6 +62,7 @@ pub(super) fn invoke(
         });
     }
     let mut before = post_args.iter().cloned().map(stmt).collect::<Vec<_>>();
+    frame.check_readable_input(s, fun, &parent, &mut before);
     let name = frame.reserve_name(s, &mut out, &mut before);
     let key = model.call(s, "frame_key", vec![name, mk_bool(s, frame.loop_frame.is_some())]);
     let op = if mutable { "mutable_frame_entry" } else { "shared_frame_entry" };

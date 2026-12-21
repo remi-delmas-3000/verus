@@ -948,6 +948,39 @@ fn refine_escaping(
     Ok(SpannedTyped::new(&body.span, &body.typ, ExprX::Block(Arc::new(stmts), Some(body.clone()))))
 }
 
+/// A rejected lowering can return the original body. Do not let a direct
+/// call lose its explicit requirement in a partially supported caller.
+fn check_entry_calls(source: &Expr, lowered: &Expr, model: &physical::Model) -> Result<(), VirErr> {
+    use crate::ast_visitor::{VisitorControlFlow, expr_visitor_walk};
+    let mut calls = Vec::new();
+    expr_visitor_walk(source, &mut |e| {
+        if let ExprX::Call { target: CallTarget::Fun(CallTargetKind::Static, name, ..), .. } = &e.x
+            && model.readable_inputs.contains_key(name) {
+            calls.push((e.span.clone(), name.clone()));
+        }
+        VisitorControlFlow::Recurse
+    });
+    if calls.is_empty() { return Ok(()); }
+    let mut checks = HashMap::<_, usize>::new();
+    expr_visitor_walk(lowered, &mut |e| {
+        if let ExprX::AssertAssume { is_assume: false, msg: Some(m), .. } = &e.x
+            && m.note == physical::READ_ENTRY {
+            *checks.entry(e.span.id).or_default() += 1;
+        }
+        VisitorControlFlow::Recurse
+    });
+    for (span, name) in calls {
+        let count = checks.entry(span.id).or_default();
+        if *count == 0 {
+            let callee = crate::ast_util::fun_as_friendly_rust_name(&name);
+            return Err(error(&span, format!(
+                "loan check: cannot establish readable for `{callee}` without a verified effect and instrumented call")));
+        }
+        *count -= 1;
+    }
+    Ok(())
+}
+
 pub fn instrument(
     krate: &Krate,
     infos: &HashMap<Fun, Arc<ResolutionInfo>>,
@@ -1098,6 +1131,15 @@ pub fn instrument(
                 Ok(result) => result,
                 Err(pending) => (body.clone(), pending),
             };
+            if let Some(index) = model.readable_inputs.get(&f.x.name)
+                && !status.scalar_effect().is_some_and(|effect| effect.parameter == *index
+                    && matches!(effect.access, ScalarLoanAccess::Shared
+                        | ScalarLoanAccess::ScalarFrame { mutable: false, .. })) {
+                return Err(error(&f.span, "cannot check readable without a verified shared scalar entry"));
+            }
+            if !model.readable_inputs.is_empty() {
+                check_entry_calls(f.x.body.as_ref().unwrap(), &body, &model)?;
+            }
             if model.spatial_posts.contains_key(&f.x.name)
                 && !status.scalar_effect().is_some_and(|e| e.access.returns_reference()) {
                 return Err(error(&f.span, "cannot check the public loan postcondition without the return tag on every path"));

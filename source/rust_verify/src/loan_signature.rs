@@ -137,6 +137,7 @@ pub(crate) fn record(tcx: TyCtxt<'_>, id: DefId) -> LoanSignature {
     let binder = tcx.fn_sig(id).skip_binder();
     let sig = binder.skip_binder();
     let mut out = LoanSignature {
+        readable_input: None,
         callable: None,
         pointer_flow: None,
         retained: None,
