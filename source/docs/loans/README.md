@@ -1,6 +1,6 @@
 # Verifying aliasing in unsafe Rust with demonic loan monitoring
 
-*Design and implementation in Verus · Stage 2.3 · December 2026*
+*Design and implementation in Verus · Stage 2.4a · December 2026*
 
 Imagine a buffer library with a safe public interface. A client borrows an element for reading. Inside the library, unsafe code has kept another way to reach the same storage, a raw pointer. Before the client reads again, the implementation writes the old value back through that pointer. The length, address and contents of the buffer are unchanged. Is the client's read still permitted?
 
@@ -10,7 +10,7 @@ Our long-term goal is for Verus to verify unsafe Rust implementations and the sa
 
 **Our proposal is to let the prover challenge any loan at any byte.** A loan records the authority obtained by borrowing storage. Follow the chosen loan through the program, including calls whose bodies are hidden. A proof must succeed for every choice. We call this *demonic loan monitoring*. Verus translates code and contracts into logical claims. A satisfiability modulo theories (SMT) solver looks for counterexamples. The solver can reason about a growing borrow tree using a fixed number of monitor fields. It also gives contracts a way to describe how a call affects loans the function being verified (the *provider*) has never seen.
 
-[Audit requirements](REQUIREMENTS.md) · [Compiler implementation](IMPLEMENTATION.md) · [Contract language](LOAN-CONTRACTS.md) · [Pointwise framing](POINTWISE-FRAMING.md)
+[Audit requirements](REQUIREMENTS.md) · [Type and value decorations](TYPE-AND-VALUE-DECORATIONS.md) · [Compiler implementation](IMPLEMENTATION.md) · [Contract language](LOAN-CONTRACTS.md) · [Pointwise framing](POINTWISE-FRAMING.md)
 
 ## Priorities
 
@@ -144,13 +144,13 @@ The call stack tells us **which protectors to remove**. The tree tells us **whic
 For a shared identity function, the fork's scalar summary uses this path. Each arrow denotes a new tag. All four pointers can designate the same bytes.
 
 ```text
-P  caller input
+X  caller input
 └─ A  protected argument
    └─ R  reference materialized in the return place
       └─ D  reference delivered to the caller
 ```
 
-1. **Evaluate the argument.** Check any accesses needed to produce P. Check the parent read and create A.
+1. **Evaluate the argument.** Check any accesses needed to produce X. Check the parent read and create A.
 2. **Run the body.** Accesses through A and its descendants update its access history. Prepare R while the argument is still protected.
 3. **Finish the frame.** Check and perform the implicit end accesses for all protectors of this frame. Then remove their protection. A guarantee at provider exit refers to R in this state.
 4. **Deliver the result.** The caller retags R to obtain D. A later read uses D against the monitor at that later point.
@@ -173,7 +173,7 @@ The two paths diverge after the shared read. Path A ends at the failed check. Pa
 
 ## The hidden access at return
 
-Ending a protector can affect another loan even after the last explicit access in the callee. For each relevant byte, remember the strongest access through the protected tag T or a descendant.
+Ending a protector can affect another loan even after the last explicit access in the callee. For each relevant byte, remember the strongest access through the protected tag P or a descendant.
 
 | History during this invocation | Effect at release on a competing branch |
 | --- | --- |
@@ -185,48 +185,48 @@ The implicit access changes permissions without executing a second value store. 
 
 ### Why the watched loan alone forgets too much
 
-Consider the [two-byte experiment](examples/end_access.rs). The array has two elements. T protects the second element. During the call, T reads the second element and optionally writes the same value back. Only afterwards does the callee create a competing mutable loan W at the first element. A raw pointer derived from W reaches the second element. Follow the second byte.
+Consider the [two-byte experiment](examples/end_access.rs). The array has two elements. P protects the second element. During the call, P reads the second element and optionally writes the same value back. Only afterwards does the callee create a competing mutable loan L at the first element. A raw pointer derived from L reaches the second element. Follow the second byte.
 
-| Moment | T only read | T wrote back |
+| Moment | P only read | P wrote back |
 | --- | --- | --- |
-| Before W exists | T remembers Read | T remembers Written |
-| W is created at the other byte | W has a latent reservation here | W has the same reservation |
-| T's protector ends | Foreign read leaves W Reserved | Foreign write disables W |
-| Caller tries a write through W's path | Permitted | Forbidden |
+| Before L exists | P remembers Read | P remembers Written |
+| L is created at the other byte | L has a latent reservation here | L has the same reservation |
+| P's protector ends | Foreign read leaves L Reserved | Foreign write disables L |
+| Caller tries a write through L's path | Permitted | Forbidden |
 
-The creation read for W covers element zero only. The distinction between the allocation and the initially designated range matters here. This example exercises a specific model of raw-pointer derivation. It gives no general license to access storage outside a reference's range.
+The creation read for L covers element zero only. The distinction between the allocation and the initially designated range matters here. This example exercises a specific model of raw-pointer derivation. It gives no general license to access storage outside a reference's range.
 
-The watch for W alone sees identical prefixes from W's birth. To predict the last write, it needs information from **before** that birth. We therefore also watch one potential releasing tag T. With several arguments, apply every required end access while the other protectors are still in force. Clearing them one by one too early could conceal a conflict.
+The watch for L alone sees identical prefixes from L's birth. To predict the last write, it needs information from **before** that birth. We therefore also watch one potential releasing tag P. With several arguments, apply every required end access while the other protectors are still in force. Clearing them one by one too early could conceal a conflict.
 
 ## Which branches feel the end access?
 
-Freeze the tree just before a protected argument T returns. For one ordinary byte, suppose T has recorded a write. The branches below show possible positions for W. The diagram describes ancestry alone. Whether a particular permission is reachable depends on the earlier accesses.
+Freeze the tree just before a protected argument P returns. For one ordinary byte, suppose P has recorded a write. The branches below show possible positions for L. The diagram describes ancestry alone. Whether a particular permission is reachable depends on the earlier accesses.
 
 ```text
-             P   ancestor
+             X   ancestor
              │
       ┌──────┴──────┐
-      T*            C   competing branch
+      P*            C   competing branch
       │             │
       R             U   below the competitor
       │
       K   below the return path
 ```
 
-T's strongest access came from somewhere in its subtree. **It is not a fresh write to memory.** In the fork, the implicit effect propagates to competing paths. A second ordinary write through T would treat even R as foreign to that write and could destroy the result being returned.
+P's strongest access came from somewhere in its subtree. **It is not a fresh write to memory.** In the fork, the implicit effect propagates to competing paths. A second ordinary write through P would treat even R as foreign to that write and could destroy the result being returned.
 
 ### Try each position for the watched loan
 
-The [release predicate](../../vstd/loans.rs#L319) answers two ancestry questions. Does the pointer for T have W on its path, including T itself (`under`)? Was T already strictly above W when W was made (`tabove`)? Evaluate both **for the same watch**.
+The [release predicate](../../vstd/loans.rs#L332) answers two ancestry questions. Does the pointer for P have L on its path, including P itself (`below_loan`)? Was P already strictly above L when L was made (`protector_above_loan`)? Evaluate both **for the same watch**.
 
-| W | T's path includes W | T strictly above W | Fork's end effect on W |
+| L | P's path includes L | P strictly above L | Fork's end effect on L |
 | --- | --- | --- | --- |
-| P | Yes | No | Skip the ancestor. |
-| T | Yes | No | Skip the source itself. |
+| X | Yes | No | Skip the ancestor. |
+| P | Yes | No | Skip the source itself. |
 | R or K | No | Yes | Spare descendants. |
-| C or U | No | No | Check the foreign write for an open W. |
+| C or U | No | No | Check the foreign write for an open L. |
 
-If W is an unprotected reservation at C, it becomes Disabled. If W is protected and already accessed this byte, a disabling write would fail the release check itself. With a read history instead, apply the foreign read rule. With no history there is no action at this byte.
+If L is an unprotected reservation at C, it becomes Disabled. If L is protected and already accessed this byte, a disabling write would fail the release check itself. With a read history instead, apply the foreign read rule. With no history there is no action at this byte.
 
 First prove `leave_ok`, then apply `end_access`. Keep all protectors of this frame live until every end access has been checked and applied. Only then call `unprotect` for each of them.
 
@@ -234,73 +234,73 @@ This is the fork's rule for incomparable branches. [Miri's traversal](https://gi
 
 ## Why one loan and one protector?
 
-Try to build a checker that tracks only the permission of W. Give it the address, the final bytes and the fact that a protector ends now. Here are the two executions from the previous example, stopped just before return.
+Try to build a checker that tracks only the permission of L. Give it the address, the final bytes and the fact that a protector ends now. Here are the two executions from the previous example, stopped just before return.
 
 ```text
                    byte 1 of the same allocation
                       /                    \
-        T  protected argument          W  competing loan
+        P  protected argument          L  competing loan
            created first                  created later
 
                  read-only run             write-back run
 bytes                 7                         7
-W at byte 1       Reserved                  Reserved
-W protected?          no                        no
-event now         release T                 release T
+L at byte 1       Reserved                  Reserved
+L protected?          no                        no
+event now         release P                 release P
 ```
 
-The input to this checker is identical in both runs. Its answer must therefore be the same. If it preserves W in both, it can approve the invalid final write. If it disables W in both, it rejects the safe one. Inspecting the value 7 more carefully cannot help. **The missing information belongs to T's past.**
+The input to this checker is identical in both runs. Its answer must therefore be the same. If it preserves L in both, it can approve the invalid final write. If it disables L in both, it rejects the safe one. Inspecting the value 7 more carefully cannot help. **The missing information belongs to P's past.**
 
 One could save a history for every protector. A library can be called under arbitrarily many outer protectors, however. That solution brings back a growing table. Instead choose two names independently before execution.
 
-- **W is the loan whose permission may be damaged.** Track whether it can still authorize the next access, whether it is protected and whether it has touched this byte.
-- **T is a possible cause of that damage.** Track whether it was created, whether it is protected and the strongest access through its subtree at this byte. This history starts even if W does not exist yet.
+- **L is the loan whose permission may be damaged.** Track whether it can still authorize the next access, whether it is protected and whether it has touched this byte.
+- **P is a possible cause of that damage.** Track whether it was created, whether it is protected and the strongest access through its subtree at this byte. This history starts even if L does not exist yet.
 
-The roles are independent. W can itself be protected. T can be anywhere in the tree. Always choosing W's parent would miss the competing branch in the picture. Choosing T only when W is born would miss the write. Tracking T alone would forget which permission to update.
+The roles are independent. L can itself be protected. P can be anywhere in the tree. Always choosing L's parent would miss the competing branch in the picture. Choosing P only when L is born would miss the write. Tracking P alone would forget which permission to update.
 
 ### What if we pick the wrong protector?
 
-In the write-back run the watch on W with an unrelated T can allow the final write. The watch pairing W with the releasing tag rejects it. The program has to satisfy **both**, because the proof is universal. With just the two names above, the [Lean example](lean/Protectors.lean#L374) examines all four ordered pairs. Only the pair that watches the victim and the right cause rejects.
+In the write-back run the watch on L with an unrelated P can allow the final write. The watch pairing L with the releasing tag rejects it. The program has to satisfy **both**, because the proof is universal. With just the two names above, the [Lean example](lean/Protectors.lean#L374) examines all four ordered pairs. Only the pair that watches the victim and the right cause rejects.
 
 One example establishes the need for history in this encoding. It does not prove that two names suffice for any sequence of releases. The proof below tackles exactly that question.
 
 ## One monitor with two independent roles
 
-The fork represents both roles in **one** ghost [`Mon`](../../vstd/loans.rs#L41). Think of it as one row of the conceptual table indexed by allocation, byte, W and T. The proof ranges over all rows. A single verification condition refers to the chosen row.
+The fork represents both roles in **one** ghost [`Mon`](../../vstd/loans.rs#L49). Think of it as one row of the conceptual table indexed by allocation, byte, L and P. The proof ranges over all rows. A single verification condition refers to the chosen row.
 
 | Fields | Question they answer |
 | --- | --- |
-| `la, l` | Which allocation and byte are we observing? |
-| `w, ws` | Which loan is being checked? Is it not yet created, open with a permission, or ended? |
-| `wacc, wprot` | Has W or a descendant accessed this byte? Does W still have a protector? |
-| `t, tmade, tprot` | Which potential releasing tag are we following? Has it been created and is it still protected? |
-| `ta` | Has T's subtree done nothing, only read, or written at least once at this byte? |
-| `tabove, tcell` | Is T strictly above W? Is T a shared interior-mutable path at this byte? |
+| `allocation, byte` | Which allocation and byte are we observing? |
+| `loan, loan_permission` | Which loan is being checked? Is it not yet created, open with a permission, or ended? |
+| `loan_accessed, loan_protection` | Has L or a descendant accessed this byte? Is L unprotected, weakly protected or strongly protected? |
+| `protector, protector_created, protector_active` | Which potential releasing tag are we following? Has it been created and is it still protected? |
+| `protector_history` | Has P's subtree done nothing, only read, or written at least once at this byte? |
+| `protector_above_loan, protector_is_cell` | Is P strictly above L? Is P a shared interior-mutable path at this byte? |
 
 The loan name is a ghost triple of integers. Freshness matters even in loops and repeated calls. Reusing a name while its earlier meaning is still observable could make a stale pointer appear live.
 
 ### Recover ancestry without traversing the tree
 
-Each pointer carries two Boolean facts. `under` says W lies on its path to the root, including itself. `under_t` says the same for T. When a child is created it inherits the parent's bits and sets the bit for its fresh name if selected. When W is born, record the parent's `under_t` in `tabove`.
+Each pointer carries two Boolean facts. `below_loan` says L lies on its path to the root, including itself. `below_protector` says the same for P. When a child is created it inherits the parent's bits and sets the bit for its fresh name if selected. When L is born, record the parent's `below_protector` in `protector_above_loan`.
 
-Now let a protector end. The [release check](../../vstd/loans.rs#L319) first asks whether the ending name equals the selected T. At an ordinary byte touched through T, the pointer for T tells us whether W is above it or equal to it. The saved `tabove` tells us whether T is above W. If neither holds, they are on competing paths. Apply the appropriate foreign action to an open W, including the check for W's **own** protection.
+Now let a protector end. The [release check](../../vstd/loans.rs#L332) first asks whether the ending name equals the selected P. At an ordinary byte touched through P, the pointer for P tells us whether L is above it or equal to it. The saved `protector_above_loan` tells us whether P is above L. If neither holds, they are on competing paths. Apply the appropriate foreign action to an open L, including the check for L's **own** protection.
 
-Only W needs the full permission state in this row. To check whether an earlier access through T was itself legal, there are also rows whose W is that tag. This division is what lets a pair of names stand in for a forest.
+Only L needs the full permission state in this row. To check whether an earlier access through P was itself legal, there are also rows whose L is that tag. This division is what lets a pair of names stand in for a forest.
 
 ## What the solver checks for a read
 
 A concrete interpreter can keep the tree for one execution. A symbolic verifier must handle arbitrary callers, loops and allocations. At function entry the caller might already hold any number of loans. How can the proof mention the one that a future write might invalidate?
 
-Choose an arbitrary allocation and byte, an arbitrary loan W and an independently chosen potential protector T. Fix the choice for the entire execution. The names may refer to future loans. Prove the instrumented program for **every** legal choice. This is the demonic part of the construction. A counterexample needs only one choice that witnesses a failure.
+Choose `I = (A, B, L, P)` with allocation A, byte B, loan L and independently selected potential protector P. Fix the choice for the entire execution. The names may refer to future loans. Prove the instrumented program for **every** legal choice. This is the demonic part of the construction. A counterexample needs only one choice that witnesses a failure.
 
 ### A read through r, step by step
 
 1. Check the entire requested range against its allocation, together with the operation's other validity requirements. A watch on another byte cannot excuse an invalid operation.
 2. Test whether r reaches the chosen allocation and byte. On a miss, this ordinary read leaves the local permission state unchanged.
-3. On a hit, inspect whether W is on r's ancestry path. Use the own-read rule if it is and the foreign-read rule otherwise. Check the guard **before** updating permission.
-4. Record an access through W when appropriate. Independently record a read through T when T is on the path. Never downgrade a previous write to a read.
+3. On a hit, inspect whether L is on r's ancestry path. Use the own-read rule if it is and the foreign-read rule otherwise. Check the guard **before** updating permission.
+4. Record an access through L when appropriate. Independently record a read through P when P is on the path. Never downgrade a previous write to a read.
 
-For example, suppose W is the shared loan of x, and the final reader D descends from W. A write via the owner is foreign to W. Once W is unprotected the write can disable it. The read through D is own for W and fails. A watch on unrelated storage may pass the same program. That does not rescue the universal proof.
+For example, suppose L is the shared loan of x, and the final reader D descends from L. A write via the owner is foreign to L. Once L is unprotected the write can disable it. The read through D is own for L and fails. A watch on unrelated storage may pass the same program. That does not rescue the universal proof.
 
 ### What the solver sees
 
@@ -352,27 +352,27 @@ Imagine the full state as a table of permissions for every loan at every byte. A
 
 The [soundness proof](lean/Pointwise.lean#L50) proceeds by induction on the trace. At its head, detection establishes that the full operation is safe. Preservation restores the starting hypothesis for the tail. Equivalently, take the first failing operation in a proposed execution. All earlier operations kept the relation intact, so some monitor must object at or before this failure.
 
-If every local step computes exactly the corresponding part of the full state and the guards agree in both directions, the verdict is exact. Protector release poses a harder problem. A monitor watching T skips end accesses issued by other protectors. Its local state can be more permissive than the real one.
+If every local step computes exactly the corresponding part of the full state and the guards agree in both directions, the verdict is exact. Protector release poses a harder problem. A monitor watching P skips end accesses issued by other protectors. Its local state can be more permissive than the real one.
 
 ## Why a missed release does not defeat the proof
 
-[Protectors.lean](lean/Protectors.lean) fixes a byte and a loan W. Imagine one row of views, each watching W with a different possible protector T. The implementation needs one arbitrary pair. The proof can reason about the family of all such pairs.
+[Protectors.lean](lean/Protectors.lean) fixes a byte and a loan L. Imagine one row of views, each watching L with a different possible protector P. The implementation needs one arbitrary pair. The proof can reason about the family of all such pairs.
 
-Call the full permission q and the permission remembered by one view p. The [family invariant](lean/Protectors.lean#L231) requires exact histories for both watched names, allows only the following discrepancies, and requires **at least one T for which p equals q**.
+Call the full permission q and the permission remembered by one view p. The [family invariant](lean/Protectors.lean#L231) requires exact histories for both watched names, allows only the following discrepancies, and requires **at least one P for which p equals q**.
 
 | The view remembers | Full permission | Why this can happen |
 | --- | --- | --- |
 | Reserved | Conflicted | The view skipped a competing end read. |
 | Active | Frozen | An unprotected active loan missed a read. |
-| Any created state | Disabled | A release disabled W. W was unprotected or had not accessed this byte. |
+| Any created state | Disabled | A release disabled L. L was unprotected or had not accessed this byte. |
 
 The final qualification matters. An accessed, protected loan cannot silently disappear. Disabling it would have failed the guard.
 
 ### Who witnesses the next failure?
 
-**Ordinary access.** All views of W receive the same own or foreign action. The exact view checks the true permission. The proof checks the permitted discrepancies case by case so that no other view rejects a step the full machine permits. On a permitted step the exact view stays exact.
+**Ordinary access.** All views of L receive the same own or foreign action. The exact view checks the true permission. The proof checks the permitted discrepancies case by case so that no other view rejects a step the full machine permits. On a permitted step the exact view stays exact.
 
-**Release by S.** Only the view with T equal to S processes the end access. It knows S's history, even when its own permission for W lags. The [release argument](lean/Protectors.lean#L136) shows that the foreign-access guard agrees across the allowed discrepancies. If the full permission changes, applying the release makes this particular view exact. If it does not change, the old witness survives. The other views can lag only in the listed ways.
+**Release by S.** Only the view with P equal to S processes the end access. It knows S's history, even when its own permission for L lags. The [release argument](lean/Protectors.lean#L136) shows that the foreign-access guard agrees across the allowed discrepancies. If the full permission changes, applying the release makes this particular view exact. If it does not change, the old witness survives. The other views can lag only in the listed ways.
 
 The proof can identify a different exact member after a release. No monitor switches identity or reconstructs history. Even when different releases cause successive changes, an exact member survives each permitted prefix.
 
@@ -397,7 +397,7 @@ To compose a call and the rest of a program, pick an actual call outcome. Covera
 
 [`modular_exact`](lean/Protectors.lean#L466) additionally requires reverse refinement of each provider summary. This rules out the loss of precision introduced by a looser contract. A safe caller rejected under an overapproximation can be consistent with the first theorem.
 
-The theorem starts with events and affected branches supplied by the frontend. The protector instance models ordinary bytes, strong reference protectors, fresh names and no deallocation. Event extraction, interior mutability, allocation reuse and the compiler's solver translation require separate justification.
+The theorem starts with events and affected branches supplied by the frontend. The base instance models ordinary bytes and fresh names. The disposal extension (`docs/loans/lean/Deallocation.lean`) adds weak and strong protection and one allocation lifetime. Event extraction, interior mutability, allocation reuse and the compiler's solver translation require separate justification.
 
 ## A contract can lose the right answer twice
 
@@ -452,7 +452,7 @@ A contract saying only “the result comes from x” would miss this effect on y
 
 **One language describes every provider.** A contract is a logical formula built from ordinary Verus expressions, pointer observations, permission clauses and relations on monitor states. The structure below specifies the meaning and scope of those clauses. A function can mention any number of arguments, make different promises on different branches and compose the effects of other calls. No list of function shapes determines what it can say.
 
-A *snapshot* is a logical record of a state at a specified point. Write I for the watch chosen by the caller, M for its state before the call and N for its state after the provider releases protection. I fixes the allocation, byte, loan W and potential protector T. Its identity is unchanged throughout. The permissions and histories inside M and N may differ.
+A *snapshot* records the state at one observation point. Write `(V, M) → (V', M')` for a normal call from entry before argument retags to exit after protector release. V and V' are shared across watches. M and M' contain both monitor roles for the same watch `I = (A, B, L, P)`. The allocation A, byte B, loan L and potential protector P remain fixed while permissions and histories can change.
 
 | Clause | What it says | Which information it can use |
 | --- | --- | --- |
@@ -460,26 +460,26 @@ A *snapshot* is a logical record of a state at a specified point. Write I for th
 | Value guarantees | What can be returned or modified? | Saved inputs, ordinary result, outgoing stores, mutable snapshots and prophecies. The same facts hold across watches. |
 | Origin and dependencies | Which path produced each pointer? Which resources must remain live? | Incoming and outgoing tags, spans, extents, selected fields, allocation identities and retained resource loans. |
 | Permission guarantees | Which accesses are permitted at this boundary? | Named pointers and the state at the stated observation point. The public claim must hold for every watch. |
-| Transition and frame | What can change for W and T, and what is preserved? | Both snapshots, the same I, shared branch choices, pointer paths, ordered events and private intermediate states. |
+| Transition and frame | What can change for L and P, and what is preserved? | Both snapshots, the same I, shared branch choices, pointer paths, ordered events and private intermediate states. |
 
-The clauses constrain **one relation**. A shared branch that chooses the result also chooses its stores and monitor effects. A guarantee about a later mutable value uses the existing prophecy machinery. A guarantee about permission at exit refers to N. It cannot by itself establish the right to read after another call.
+The clauses constrain **one relation**. A shared branch that chooses the result also chooses its stores and monitor effects. A guarantee about a later mutable value uses the existing prophecy machinery. A guarantee about permission at exit refers to M'. It cannot by itself establish the right to read after another call.
 
-The public contract may hide internal retag names and intermediate states. It must still describe all possible visible effects on the selected W and T, including when the selected loan belongs to a caller several frames up. An unchanged component requires a proof of preservation. Omitting a constraint leaves the caller less information.
+The public contract may hide internal retag names and intermediate states. It must still describe all possible visible effects on the selected L and P, including when the selected loan belongs to a caller several frames up. An unchanged component requires a proof of preservation. Omitting a constraint leaves the caller less information.
 
 ## Building a contract from primitives
 
 The proposed language lets an author state a useful guarantee directly and lets inference produce a formula in **the same language**. The compiler proves the formula from the implementation. For a complex function, the author can supply a stronger claim and take on its proof obligation.
 
-Here is the intended logical form. This is logical notation. Let X be the saved arguments, input store and resources. Let Y be the shared result, output store, resources and visible choices. Pointer records also have projections relative to I.
+Here is the intended logical form. This is logical notation. Let V be the saved arguments, input store and resources. Let V' be the shared result, output store, resources and visible choices. Pointer records also have projections relative to I.
 
 ```text
-requires  SharedEntry(X)
-      and LoanEntry(I, X, M)
+requires  SharedEntry(V)
+      and LoanEntry(I, V, M)
 
-ensures   SharedExit(X, Y)
-      and Origin(I, X, Y)
-      and Transition(I, X, M, Y, N)
-      and LoanExit(I, Y, N)
+ensures   SharedExit(V, V')
+      and Origin(I, V, V')
+      and Transition(I, V, M, V', M')
+      and LoanExit(I, V', M')
 ```
 
 Each name stands for a formula written by the author or inferred by Verus. For example, a scalar result with no outgoing pointers may need only `true` for origin. A condition over shared inputs can guard a whole conjunction spanning multiple rows. General state relations live inside the scope of the fixed watch. Public clauses use the watch-independent interpretation explained below.
@@ -506,32 +506,32 @@ fn touch<'a>(x: &'a mut u32, y: &mut u32, write: bool) -> &'a mut u32 {
 }
 ```
 
-For this example, take distinct ordinary scalars. Save the incoming write flag as b. Let A and B be the protected argument paths for x and y. Let R be the return-place pointer. These names describe private witnesses for the following composition.
+For this example, take distinct ordinary scalars. Save the incoming write flag as b. Let X and Y be the protected argument paths for x and y. Let R be the return-place pointer. These names describe private witnesses for the following composition.
 
 ```text
 M  → enter both arguments in order                 → M1
-M1 → read through B                               → M2
-M2 → if b then write the saved value via B
+M1 → read through Y                               → M2
+M2 → if b then write the saved value via Y
           else leave the state unchanged          → M3
-M3 → prepare R below A                            → M4
-M4 → end accesses for A and B, then unprotect     → N
+M3 → prepare R below X                            → M4
+M4 → end accesses for X and Y, then unprotect     → M'
 ```
 
-Each arrow includes its guard. A contract must establish that the entry requirements suffice for all these operations. The return path is below x, the written value of y equals its entry value, and the transition uses the very same b. Caller delivery happens after N. The diagram abbreviates internal retags but preserves the order the proof must justify.
+Each arrow includes its guard. A contract must establish that the entry requirements suffice for all these operations. The return path is below x, the written value of y equals its entry value, and the transition uses the very same b. Caller delivery happens after M'. The diagram abbreviates internal retags but preserves the order the proof must justify.
 
 ### Instantiate the arbitrary watch
 
-Choose W as an older unprotected shared loan of y and T as B. The caller retains that loan, discards the returned reference to x, then reads y through W.
+Choose L as an older unprotected shared loan of y and P as Y. The caller retains that loan, discards the returned reference to x, then reads y through L.
 
 | Effect at the byte in y | b false | b true |
 | --- | --- | --- |
-| History through T | Read | Written |
-| W after the explicit body access | Frozen | Disabled |
-| End access through T | Foreign read | Foreign write |
-| T after release | Unprotected | Unprotected |
-| Last read through W | Permitted | Rejected |
+| History through P | Read | Written |
+| L after the explicit body access | Frozen | Disabled |
+| End access through P | Foreign read | Foreign write |
+| P after release | Unprotected | Unprotected |
+| Last read through L | Permitted | Rejected |
 
-This time the explicit write already disables W. In the earlier two-byte example W was created later, so only the end access exposed the difference. Both tests are needed. Looking only at the returned reference would miss both. The [test harness](../../rust_verify_test/tests/loans/interactions.rs) runs the indirect call with lifetime checking off so the old shared loan can overlap the mutable argument.
+This time the explicit write already disables L. In the earlier two-byte example L was created later, so only the end access exposed the difference. Both tests are needed. Looking only at the returned reference would miss both. The [test harness](../../rust_verify_test/tests/loans/interactions.rs) runs the indirect call with lifetime checking off so the old shared loan can overlap the mutable argument.
 
 ## The reference values Verus needs
 
@@ -541,7 +541,7 @@ Consider a function that returns a mutable reference to a field. The caller can 
 
 ### Extend the existing value representation
 
-The following are the required logical components. The current [packing pass](../../vir/src/loan_check/physical/reference_value.rs) combines selected values with ghost locals after instrumentation. The [target VIR design](IMPLEMENTATION.md#reference-values-in-vir) makes these components available before instrumentation. VIR is the typed Verus intermediate representation. This pass leaves Rust's executable types and calling convention unchanged.
+The following are the required logical components. The [typed leaf plan](../../vir/src/loan_check/physical/reference_value.rs) identifies selected producers before instrumentation. The [target VIR design](TYPE-AND-VALUE-DECORATIONS.md#reference-values-in-vir) extends this representation to every supported occurrence. VIR is the typed Verus intermediate representation. This pass leaves Rust's executable types and calling convention unchanged.
 
 | Source type | Components carried together |
 | --- | --- |
@@ -560,12 +560,12 @@ The target is composition through ordinary field and variant operations. Current
 
 ## Tags, spans and allocation extents
 
-A pointer needs more than a numeric address. The ghost record, currently [`loans::Ptr`](../../vstd/loans.rs#L56) and called `PtrInfo` in the design, combines four facts. Its tag is a dynamic loan identity. Its two ancestry bits relate that loan to the current watch. Its span describes the referent. Its extent describes the allocation containing the referent.
+A pointer needs more than a numeric address. The ghost record, [`loans::PtrInfo`](../../vstd/loans.rs#L64), combines four facts. Its tag is a dynamic loan identity. Its two ancestry bits relate that loan to the current watch. Its span describes the referent. Its extent describes the allocation containing the referent.
 
 | Field | Meaning | When it changes |
 | --- | --- | --- |
 | `tag` | Dynamic loan name | A retag creates a fresh child. |
-| `under`, `under_t` | Does the path include W or T? | A child inherits each bit or sets it when its own name matches. |
+| `below_loan`, `below_protector` | Does the path include L or P? | A child inherits each bit or sets it when its own name matches. |
 | `alloc, lo, hi` | Allocation and half-open span [lo, hi) | Projecting a field or taking a subslice changes the designated bytes. |
 | `alo, ahi` | Allocation extent [alo, ahi) | Preserved within the allocation. Replacing the pointer can change it. |
 
@@ -605,7 +605,7 @@ Mainline [keeps decorations in type identifiers](../../vir/src/sst_to_air.rs#L32
 
 In the verification copy, form one typed value at each producer. Ordinary value reasoning sees its erasure. The loan checker sees the original path. An equality proof about the two integers must never let the solver replace the information for x with the information for y.
 
-The [proposed VIR interface](IMPLEMENTATION.md#reference-values-in-vir) extends the existing mutable operations and makes the shared dereference explicit for instrumentation. It keeps Verus's [raw pointer view](../../vstd/raw_ptr.rs#L91), including address, abstract provenance and metadata. A Tree Borrows loan name identifies a particular path through an allocation. Several such paths can have the same address.
+The [recursive VIR interface](TYPE-AND-VALUE-DECORATIONS.md#reference-values-in-vir) extends the existing mutable operations and makes the shared dereference explicit for instrumentation. It keeps Verus's [raw pointer view](../../vstd/raw_ptr.rs#L91), including address, abstract provenance and metadata. A Tree Borrows loan name identifies a particular path through an allocation. Several such paths can have the same address.
 
 ### A check on the translation
 
@@ -613,19 +613,19 @@ Run an ordinary operation on the erased inputs. Separately run the instrumented 
 
 ## Where the tag lives in VIR
 
-**Target representation.** Give every reference and raw pointer in the instrumented verification copy a typed wrapper. Keep the original payload operations. Add one ghost field holding the complete `loans::PtrInfo`. Its `tag` field supplies the dynamic identity. The public [`loans::Tag`](../../vstd/loans.rs#L110) is an opaque view for contract clauses. Storing another independently assignable tag would allow the two identities to disagree.
+**Target representation.** Give every reference and raw pointer in the instrumented verification copy a typed wrapper. Keep the original payload operations. Add one ghost field holding the complete `loans::PtrInfo`. Its `tag` field supplies the dynamic identity. The public [`loans::Tag`](../../vstd/loans.rs#L118) is an opaque view for contract clauses. Storing another independently assignable tag would allow the two identities to disagree.
 
-V is the proposed verification representation. These are its logical projections. The compiler preserves the original ordinary value and supplies evidence for its reference-bearing parts.
+V translates executable values recursively. These four datatypes live in a private verification copy. Struct and enum fields, array elements, and both mutable snapshots can themselves contain translated values.
 
 ```text
-V(&mut T)     current : V(T)    future : V(T)    info : PtrInfo
-V(&T)         value   : V(T)                     info : PtrInfo
-V(*mut T)     value   : original *mut T          info : PtrInfo
-V(*const T)   value   : original *const T        info : PtrInfo
+V(&mut T)   = MutRef<V(T)>  { current: V(T), future: V(T), info: PtrInfo }
+V(&T)       = SharedRef<V(T)> { value: V(T), info: PtrInfo }
+V(*mut T)   = RawMut<T>     { pointer: *mut T, info: PtrInfo }
+V(*const T) = RawConst<T>   { pointer: *const T, info: PtrInfo }
 
 info : loans::PtrInfo
   ├─ tag : Loan                  dynamic identity
-  ├─ under, under_t              relative to W and T
+  ├─ below_loan, below_protector  relative to L and P
   └─ alloc, lo, hi, alo, ahi     geometry
 ```
 
@@ -635,7 +635,7 @@ For raw pointers, retain the pointee type as type information. Constructing the 
 
 - **Value reasoning** uses the original payload. Preserve the existing entry snapshot for `old` and the prophecy interpretation of `final`. Neither operation creates a new loan.
 - **Instrumentation** projects the complete PtrInfo before losing the typed path. Use it with the current Mon. Putting permissions inside each copy would let an old copy keep a stale permission after a write elsewhere.
-- **Contracts** resolve `tag(r)` from the same wrapper for ancestry checks. Resolve span and extent from its geometry. Do this before ordinary equality can identify equal payloads. The public token cannot expose the chosen W or T.
+- **Contracts** resolve `tag(r)` from the same wrapper for ancestry checks. Resolve span and extent from its geometry. Do this before ordinary equality can identify equal payloads. The public token cannot expose the chosen L or P.
 
 The four [VIR type cases](../../vir/src/loan_check/physical/reference_value.rs#L11) are `MutRef`, a `Ref` decoration, primitive `Ptr` and a `ConstPtr` decoration. These are the source types. The private wrapper belongs to the verification copy.
 
@@ -652,53 +652,54 @@ Use the same operations for a local, a function parameter and a field selected b
 | Select a branch | Select the complete wrapper under the same guard as the value. Only unpack a variant after proving its discriminant. |
 | Compare | Apply the source operation to the ordinary operands, preserving its existing value or pointer semantics. Exclude all ghost fields, including those nested in aggregates. |
 
-For a shared borrow of an ordinary field, let q be the parent's PtrInfo narrowed to that field, k the new name and v its shared payload. The [borrow operations](../../vstd/loans.rs#L278) give the following construction.
+For a shared borrow of an ordinary field, let q be the parent's PtrInfo narrowed to that field, k the new name and v its shared payload. The [borrow operations](../../vstd/loans.rs#L286) give the following construction.
 
 ```text
 assert borrow_ok(M, q, k, Frz)
-N = borrowed(M, q, k, Frz, false)
+M' = borrowed(M, q, k, Frz, false)
 r = Shared(v, child(M, q, k))
 ```
 
-The last argument to `borrowed` becomes true for a protected argument retag. The child inherits q's geometry. Its tag is k. Its W bit is `q.under || k == M.w`, and similarly for T.
+The last argument to `borrowed` becomes true for a protected argument retag. The child inherits q's geometry. Its tag is k. Its L bit is `q.below_loan || k == M.loan`, and similarly for P.
 
 ### Two assignments with opposite effects on provenance
 
-Consider `m: &mut Slot`, where Slot has a field `item: Option<&u32>` and a counter. Let P name the path to the slot, A the stored reference's path and F the final slot value. Use B for the path delivered by the replacement expression.
+Consider `m: &mut Slot`, where Slot has a field `item: Option<&u32>` and a counter. Let S name the path to the slot, A the stored reference's path and F the final slot value. Use B for the path delivered by the replacement expression.
 
 ```text
-before         Mut( current = { 0, Some(Shared(7,A)) }, future = F, P )
-m.count = 1    Mut( current = { 1, Some(Shared(7,A)) }, future = F, P )
+before         Mut( current = { 0, Some(Shared(7,A)) }, future = F, S )
+m.count = 1    Mut( current = { 1, Some(Shared(7,A)) }, future = F, S )
 m.item = Some(b)
-               Mut( current = { 1, Some(Shared(7,B)) }, future = F, P )
+               Mut( current = { 1, Some(Shared(7,B)) }, future = F, S )
 ```
 
-Check each store through P at the affected field's bytes. The second store replaces A even though both integers are 7. A later match reads the slot through P. Dereferencing its selected payload uses the resulting path from B. Replacing `item` with `None` removes that path from the slot. Neither replacement by itself revokes independent copies of A.
+Check each store through S at the affected field's bytes. The second store replaces A even though both integers are 7. A later match reads the slot through S. Dereferencing its selected payload uses the resulting path from B. Replacing `item` with `None` removes that path from the slot. Neither replacement by itself revokes independent copies of A.
 
 ## Carry the wrapper through SST and AIR
 
-The implementation can use a VIR product to extend the mutable wrapper. This preserves Verus's existing solver rules for [current and future](../../vir/src/prelude.rs#L258). For a scalar store `*m = v`, let m be the pair (u, p), where u is the original mutable payload. After evaluating the operands once, the logical update is
+For a scalar store `*m = v`, save the operands once. The required solver semantics preserve the existing [current and future](../../vir/src/prelude.rs#L258) rules.
 
 ```text
-assert access_ok(M, p, true)
-N  = after_access(M, p, true)
-u' = update_current(u, v)
-m' = (u', p)
-
-current(u') = v       future(u') = future(u)       RefInfo(m') = p
+assert access_ok(M, m.info, true)
+M' = after_access(M, m.info, true)
+m'.current = v
+m'.future  = m.future
+m'.info    = m.info
 ```
 
-The [guard and transition](../../vstd/loans.rs#L226) use the same incoming state. The first two equations about u' follow from the mutable update axioms. The last follows from rebuilding the product with its second field unchanged. Assignment to m itself must instead replace both fields.
+Only the pointee has a prophecy. If v itself is a reference, the entire incoming wrapper becomes the new current value. The [guard and transition](../../vstd/loans.rs#L234) use the same incoming state. Reassigning the variable m replaces its entire wrapper.
 
 ### What exists in the fork
 
-[Local packing](../../vir/src/loan_check/physical/reference_value.rs#L30) runs [after instrumentation](../../vir/src/loan_check.rs#L1224). For eligible initialized bindings with a companion pointer in scope, it creates a spec tuple. It rewrites subsequent variable expressions **and places** to field zero for the payload and field one for the current `loans::Ptr`. The internal index named `TAG` selects the full record. [By-value transfer](../../vir/src/loan_check/physical/flow.rs#L174) also pairs selected leaves.
+The [Stage 2.4a working implementation](TYPE-AND-VALUE-DECORATIONS.md#stable-evidence-and-changing-state) builds recursive values and computes ghost state for a subset of executable VIR. For example, on a direct call with a translated body, the provider computes the result while its arguments are protected. It performs every end access before removing any protector. The caller receives the updated monitor and fresh-name counter even when it discards the result. The new path still needs coverage checks, erasure, solver lowering and the additional access assertions.
+
+The [physical checker](../../vir/src/loan_check.rs) still uses a separate path for its proofs. Its [reference builders](../../vir/src/loan_check/physical/reference_value.rs) lower selected leaves to private pairs. These pairs are a migration detail. A successful legacy proof does not validate the new computations.
 
 ### What must become uniform
 
-1. **VIR.** Establish the representation at every producer, including parameters, constructors, call results and imported stores. Keep resource checks on the original Rust move paths. A synthetic product must never make a mutable reference copyable.
+1. **VIR.** Establish the representation at every producer, including parameters, constructors, call results and imported stores. Keep resource checks on the original Rust move paths. Adding ghost fields must never make a mutable reference copyable.
 2. **SST.** Preserve both projections through temporaries, branch joins, snapshots and [mutable resolution](../../vir/src/ast_to_sst.rs#L4364). Resolve the ordinary value and nested evidence together. Preserve the outer PtrInfo. Generate a guard before committing each monitor update.
-3. **AIR.** Keep the [nested update path](../../vir/src/sst_to_air.rs#L2269) through the tuple field and `MutRefCurrent`. Rebuild enclosing fields on the way out. Check boxing, generic instantiation and equality at each boundary for accidental loss or exposure of provenance.
+3. **AIR.** Keep the [nested update path](../../vir/src/sst_to_air.rs#L2269) through the translated fields and `MutRefCurrent`. Rebuild enclosing fields on the way out. Check boxing, generic instantiation and equality at each boundary for accidental loss or exposure of provenance.
 
 Late packing alone cannot recover a lender discarded earlier. Require a checked producer for each consumed PtrInfo. Report missing coverage at the source operation.
 
@@ -748,10 +749,10 @@ assert fresh_ok(M, A)
 M1 = after_alloc(M, A)
        ... borrows and accesses ...
 assert dealloc_ok(M2, p)
-N = after_dealloc(M2, p)
+M' = after_dealloc(M2, p)
 ```
 
-When W selects A, [allocation](../../vstd/loans.rs#L301) opens an Active root. When T selects A, it records creation without protection. These tests compare names. Ordinary byte accesses also test allocation and range. The root's initial permission says nothing about whether a typed value has been initialized.
+When L selects A, [allocation](../../vstd/loans.rs#L315) opens an Active root. When P selects A, it records creation without protection. These tests compare names. Ordinary byte accesses also test allocation and range. The root's initial permission says nothing about whether a typed value has been initialized.
 
 The [scope exit pass](../../vir/src/loan_check/physical.rs#L2250) saves a result where necessary and processes departing owners in reverse order. Saving a reference cannot prolong its local referent's life. The [SST regression](../../rust_verify_test/tests/loans/rules.rs#L445) checks that two allocations have two matching deallocation checks.
 
@@ -770,7 +771,7 @@ shared outcome    fresh allocation A, pointer p, ownership of A
 for each watch I  exists M1, M2.
                     Allocate(I, M, A, 4, M1) and
                     Write(I, M1, root(A), [0,4), M2) and
-                    Deliver(I, M2, p, N)
+                    Deliver(I, M2, p, M')
 ```
 
 Here M1 and M2 are private intermediate states. Delivery includes any required result retags. The caller gets the appropriate initialized storage permission and the right to dispose of the block. The provider cannot retain a duplicate right. A raw allocation without the write would give the caller no initialized u32 to read.
@@ -798,14 +799,16 @@ after reuse       r ───── B  [0,4)   live at the same address
 ### Admission and effects
 
 1. **Recover the whole allocation.** Establish that A is live and the provider has authority to dispose of it. Run required destructors while their storage is live and account for their calls. For [raw deallocation](../../vstd/raw_ptr.rs#L950), supply the matching base address, size, alignment, provenance, complete raw range permission and deallocation token. A pointer to a field cannot justify freeing the enclosing block.
-2. **Check the free before changing state.** Apply [`dealloc_ok`](../../vstd/loans.rs#L373) to the full owner range. For each hit it checks write access and forbids ending an open, protected, accessed W other than `Cel`. This additional test matters even on an own path where an ordinary write could succeed. A caller's strong protector can therefore rule out the free inside a nested call.
-3. **Consume ownership and end loans.** On success, consume the resources and record A as dead in the shared lifetime model. For each hit, `after_dealloc` ends any open W. It leaves T's history alone. A free cannot silently remove a protector. Preserve unrelated allocations unless the destructor or another operation changed them.
+2. **Check the implicit write first.** Apply the ordinary write guard over the full allocation. Compute the resulting state before checking strong protection. A zero-length reference may have touched no byte at entry. Freeing through it can be the first access to a byte. A check against the old accessed bit would miss this violation.
+3. **Consume ownership and end loans.** On success, consume the resources, mark A dead in the shared state and retire its tree. Skip its later release events. Preserve unrelated allocations unless another effect changed them.
 
 The caller must reject a second disposal for lack of ownership and reject a dereference through q even after address reuse. A conditional disposal must use the **same branch** for the returned ownership, liveness and watch transition. If the caller cannot establish survival, it cannot safely access the block.
 
-### What remains unproved
+### Why a Box needs weak protection
 
-`in_bounds` checks geometry. It cannot establish liveness or ownership. Empty ranges hit no byte, so resource checks must stand independently. The [Lean protector model](lean/Protectors.lean) excludes deallocation and name reuse. Extending its invariant and checking these heap contracts across separately verified calls are open work.
+A function may drop an owning Box argument. Strong protection would reject its own legal free. Omitting protection would allow a competing write to disable a protected, accessed loan. Weak protection keeps the ordinary access and release rules and omits only the extra strong-protector check.
+
+The Lean model (`docs/loans/lean/Deallocation.lean`) proves the reduction under two policies for ordinary bytes. The [PLDI Rocq artifact](https://doi.org/10.5281/zenodo.15002703) checks all active strong protectors on the tree. [Miri](https://github.com/rust-lang/miri/blob/master/src/borrow_tracker/tree_borrows/tree.rs) checks accessed non-Cell bytes after the write. An untouched zero-length child off the write path separates the policies. The Verus target here is Miri. The proof assumes correct paths, strength, byte domain and authority. It leaves address reuse, interior mutability and compiler lowering open.
 
 ## The contract language today
 
@@ -835,23 +838,23 @@ For example, `flag ==> loans::readable(r)` is admitted when flag is an ordinary 
 
 ## Why positivity alone is insufficient
 
-A public permission P means that the local permission p(i) holds for **every** watch i. The compiler would like to replace P with p(i) while checking one arbitrary watch. A formula used in contracts has to survive that substitution twice.
+A public permission F means that the local permission f(i) holds for **every** watch i. The compiler would like to replace F with f(i) while checking one arbitrary watch. A formula used in contracts has to survive that substitution twice.
 
 - **As a goal**, proving the local formula at every watch must establish the public formula. A provider proving a guarantee and a client proving a precondition both need this direction.
 - **As a premise**, the public formula must justify the local instance at the current watch. A provider using a precondition and a caller importing a guarantee both need this direction.
 
-Consider two permissions P and Q. This truth table is a test of the logical translation. It does not assume a particular Rust program realizes the table.
+Consider two permissions F and G. This truth table is a test of the logical translation. It does not assume a particular Rust program realizes the table.
 
-| Watch | p | q | p or q |
+| Watch | f | g | f or g |
 | --- | --- | --- | --- |
 | First | True | False | True |
 | Second | False | True | True |
 
-**Disjunction fails as a goal.** Every watch approves one read, but neither read passes every watch. A guarantee `P || Q` would be false. Both occurrences were positive. Allowing an existential choice of which pointer to read makes the same mistake. Each watch can supply its own answer.
+**Disjunction fails as a goal.** Every watch approves one read, but neither read passes every watch. A guarantee `F || G` would be false. Both occurrences were positive. Allowing an existential choice of which pointer to read makes the same mistake. Each watch can supply its own answer.
 
-**Negation fails as a premise.** Public `!P` is true because the second watch objects. Assuming `!p` at the first watch contradicts the actual local state. Similarly, public `P ==> Q` is true because P is false, but the first local implication is false. A permission cannot be an ordinary branch selector.
+**Negation fails as a premise.** Public `!F` is true because the second watch objects. Assuming `!f` at the first watch contradicts the actual local state. Similarly, public `F ==> G` is true because F is false, but the first local implication is false. A permission cannot be an ordinary branch selector.
 
-**Conjunction and shared guards work.** Proving both permissions at every watch is equivalent to proving each universally. A shared Boolean g has the same value at every watch. If g is false, `g ==> P` holds everywhere. If true, both interpretations require P. A conditional can therefore guard two complete clauses with the same saved choice.
+**Conjunction and shared guards work.** Proving both permissions at every watch is equivalent to proving each universally. A shared Boolean guard has the same value at every watch. If guard is false, `guard ==> F` holds everywhere. If true, both interpretations require F. A conditional can therefore guard two complete clauses with the same saved choice.
 
 The [checker](../../vir/src/loan_check/surface.rs) rejects unsupported formulas, including hidden uses in Boolean bindings and helpers. The [negative tests](../../rust_verify_test/tests/loans/clauses.rs) check the reason and location. Any extension must justify both directions or provide separate rules for proving and using the formula.
 
@@ -883,18 +886,16 @@ ensures readable(result)
 
 For a subslice, use `part` and prove the element bounds separately. For a maximum, save the comparison including the tie rule as `take_left`. Use it to guard both the result and the effects.
 
-### Build effects from a small vocabulary
+### State what survives a call
 
-Inside a fixed watch, compose relations for allocation, retag, read, write, end access, unprotect and deallocation. Each has a guard and a transition. For `touch`, B is the protected path for y and b the saved flag. Between entry and return preparation we can write
+A provider can describe an effect directly in its postcondition. For a helper whose only effect is a direct raw read through p, a proposed frame clause is
 
 ```text
-body(I, B, b, M1, M3) =
-    exists M2. Read(I, B, M1, M2) and
-        ((b and Write(I, B, M2, M3)) or
-         (not b and M3 = M2))
+ensures !loans::covers(p) ==>
+    loans::monitor() == old(loans::monitor())
 ```
 
-The equality preserves both roles after the read. The write updates both by the rules for I. Only the intermediate snapshot is private. The same b selects the branch for every I. The provider separately proves that each selected operation is permitted.
+Here `covers` asks whether p designates the watched byte. Both sides refer to one fixed watch. The [worked contracts](LOAN-CONTRACTS.md#from-footprints-to-contracts) show how to constrain a hit as well. The compiler checks accesses in source order and accounts for implicit retags and releases. It can infer stronger endpoint facts for a client that needs them.
 
 ## Why a function pointer can lose an obligation
 
@@ -1026,18 +1027,20 @@ The [three-crate experiment](../../rust_verify_test/tests/loans/cross_crate.rs) 
 
 **The current trust boundary matters.** Mode B uses `--check-loans --no-lifetime` for selected clients. Verified provider exports still require mode L with lifetime checking enabled. External bodies must honor their declared safety and contract obligations. Successful verification of an uninstrumented path cannot establish loan safety. Check coverage and the generated proof obligations for each relevant function.
 
-**Stage 2.3.** The [reader tests](../../rust_verify_test/tests/loans/clauses.rs) check a named shared scalar input, a separately verified forwarding wrapper, discarded results and missing provider evidence. An [independent proof](../../rust_verify_test/tests/loans/fixtures/clauses/reader_boundary.rs) checks the admission implication. Next, [Stage 2.4a](IMPLEMENTATION.md#reference-values-in-vir) makes PtrInfo available before instrumentation. Generalizing the entry language follows that migration.
+**Stage 2.3.** The [reader tests](../../rust_verify_test/tests/loans/clauses.rs) check a named shared scalar input, a separately verified forwarding wrapper, discarded results and missing provider evidence. An [independent proof](../../rust_verify_test/tests/loans/fixtures/clauses/reader_boundary.rs) checks the admission implication. [Stage 2.4a](TYPE-AND-VALUE-DECORATIONS.md#reference-values-in-vir) is in progress. The current priority is to complete and validate the ghost computations before generating new assertions and generalizing the entry language.
 
-Stage 2.3 matched all **182 loan test groups**, including the 180 Stage 2.2 groups, both reader groups and normally ignored controls. Four ordinary Verus compatibility targets passed 189 tests. The tests check behavior and selected generated obligations. A later proof should give the relevant VIR and SST fragments semantics in Lean and connect the compiler to the generic results.
+The historical Stage 2.3 run matched all **182 loan test groups**, including the 180 Stage 2.2 groups, both reader groups and normally ignored controls. The later fail-closed baseline at the start of Stage 2.4a had **142 passing and 40 failing groups**. Several tests now stop at an earlier coverage diagnostic. Count rejected positive controls separately from proved safety. Four ordinary Verus compatibility targets passed 189 tests. The tests check behavior and selected generated obligations. A later proof should give the relevant VIR and SST fragments semantics in Lean and connect the compiler to the generic results.
 
 ## Reproduce the evidence
+
+This design update describes the development workspace. The compiler, tests and formal models are versioned separately from this documentation change. Paths printed as code identify working files that may be absent in a documentation-only checkout. For reproduction, record the implementation revision and the model and harness versions used.
 
 Read the results in three passes. First, check that the intended body and operation were instrumented. Then identify the exact obligation the prover discharged or failed. Finally, change one relevant fact and confirm that the verdict moves for the expected reason.
 
 | Check | What to look for |
 | --- | --- |
 | Rust | The implicit two-phase receiver compiles. Its explicit neighbor fails. The lifetime translator is checked without running a dangling access. |
-| Lean | The three models compile. The audit checks the axiom dependencies of 64 named theorems. |
+| Lean | The five modules compile. The audit checks the axiom dependencies of 86 named theorems. |
 | Miri | The script compares 33 concrete mirror executions and both protector release histories. It checks the first invalid operation on failing paths. |
 | Verus | Fourteen probes plus four variations check verdicts, physical coverage and diagnostics. The full loan suite is a separate run. |
 
@@ -1053,4 +1056,4 @@ vargo test -p rust_verify_test --test mut_refs --test mut_refs_old --test mut_re
 
 The [test guide](../../rust_verify_test/tests/loans/README.md) explains the modes and controls. Start with [reference values](../../rust_verify_test/tests/loans/reference_values.rs), [public clauses](../../rust_verify_test/tests/loans/clauses.rs) and [modular calls](../../rust_verify_test/tests/loans/modular.rs). For each successful proof, ask which specific change should make it fail.
 
-For a reading copy, run `python3 docs/loans/build.py --pdf` with Pandoc and WeasyPrint installed. Open `docs/loans/book/index.html` for links into the checkout or `docs/loans/book/loans.pdf` for links to the repository branch. Omit `--pdf` to build only HTML.
+For a reading copy, run `python3 docs/loans/build.py --pdf` with Pandoc and WeasyPrint installed. Open `docs/loans/book/index.html` for links into the checkout or `docs/loans/book/loans.pdf` for links to the repository branch. Add `--contracts` for the standalone contract guide or `--decorations` for the VIR design. Omit `--pdf` to build only HTML.

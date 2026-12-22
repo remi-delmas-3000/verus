@@ -72,23 +72,50 @@ decline the use. Never obtain a stronger origin from lifetime constraints.
 | 26. Reference representation | Trace all four pointer kinds from creation to consumption. Mutate through a reference and replace a stored reference with an equal-valued one. The former keeps the outer PtrInfo and prophecy. The latter changes the inner PtrInfo. Compare ordinary equality, raw casts, enum variants and nested aggregate updates. |
 | 27. Public clause semantics | Prove both directions of the watch translation for each admitted connective. Try complementary local permissions, a negative assumption, a hidden helper and a saved shared guard. Check provider and client positions. |
 | 28. Monitor refinement | Exhibit admission, exit coverage for the actual shared result, and invariant preservation. Require reverse refinement for exactness. Test loss of correlation separately from excess shared outcomes under one watch. |
-| 29. Storage lifetime | Distinguish slot death from heap disposal. Check initialization, full owner range, allocation identity, authority, active protectors, double free and address reuse. Require independent ownership checks for empty ranges. |
+| 29. Storage lifetime | Distinguish slot death from heap disposal. Check initialization, full owner range, allocation identity, authority, active protectors, double free and address reuse. Require independent ownership checks for empty ranges. Pair an own free under weak and strong protection with a foreign free that disables an accessed weak loan. Distinguish a first access by the free from an untouched off-path byte. Check the Lean cases (`docs/loans/lean/Deallocation.lean`) against the selected policy. |
 | 30. Framing and loops | Challenge the summary with an unrelated byte, a write followed by restoration, a private reborrow and a saved path changed on a backedge. Establish initialization, preservation and every exit. Check a second iteration with fresh names. |
 | 31. Language generality | Express identity, projection, forwarding, guarded choice, optional results and discarded effects using the same primitives. Change argument order and nesting. A new signature-specific compiler case counts as partial coverage. |
 | 32. Provider evidence | Verify the same imported requirement at two distinct actuals. Remove metadata, fail the provider, run selection only and substitute incompatible layout or stale evidence. None may grant the missing fact. |
 
 ## Reference representation gate
 
-Apply requirement 26 to [Stage 2.4a](IMPLEMENTATION.md#reference-values-in-vir)
+Apply requirement 26 to [Stage 2.4a](TYPE-AND-VALUE-DECORATIONS.md#reference-values-in-vir)
 before expanding the contract language. Request a typed VIR dump immediately
 before monitor instrumentation, the corresponding SST, and the final AIR.
+Inspect `crate-loan-types.vir` for the recursive translation and
+`crate-loan-layouts.txt` for its source layout inputs. Check
+the nested fixture (`rust_verify_test/tests/loans/fixtures/reference_values/v_recursive.rs`)
+and the layout fixture (`rust_verify_test/tests/loans/fixtures/reference_values/v_geometry.rs`).
+Both must reach the type pass. Their current coverage rejections remain
+separate evidence that physical verification of these signatures is open.
 A packed temporary after instrumentation alone cannot demonstrate the change.
+
+Audit the representation, computations and solver obligations separately.
+For the computation step, inspect the private VIR for the following cases.
+
+- In `*r = other` with `r: &mut &T`, the complete inner wrapper is replaced.
+  The outer evidence and outer prophecy remain unchanged. A retag produces
+  a new wrapper. Reject a mutation of an existing wrapper's tag in place.
+- Exercise all four combinations of L and P path membership across watches.
+  Include a sibling write that is foreign to L and updates P's history.
+- Check that two executions of one site use different serials, including
+  after nested calls. Save entry paths before parameter replacement. On
+  every normal exit prepare the result, run all end accesses, unprotect,
+  write back state and only then perform caller delivery. Discard the result
+  in a second client and compare the monitor updates.
+- Distinguish a weakly protected owner's permitted free from an illegal
+  foreign write through its parent. Verify which pass emits each event.
+  A model proof alone cannot establish coverage of Box in the compiler.
+- Inspect unsupported operations as well as pending constructors. Missing
+  transitions can leave no pending operands. Require an explicit coverage
+  argument before using the computed state in solver obligations.
 
 | Test | Evidence required |
 | --- | --- |
 | Same type and equal value, different lenders | Source type IDs and ordinary equality match mainline. Write through one owner. Only the corresponding loan is disabled. |
 | Four reference kinds | Find the producer and `RefInfo` operand without looking up a local's shadow name. Check a temporary and a cross-crate result as well as locals. |
-| Nested mutable field replacement | Check both currents, both futures and outer identity. Swap an equal-valued reference, then remove the payload. Prove the updated evidence reaches the owner on resolution. |
+| Source geometry | Compare slot width, pointee width, alignment, and field offsets to the compilation target. Check a padded struct, a slice of that struct, and a zero-sized element. Preserve the original type under symbolic size queries. Missing metadata or conflicting layouts cannot yield a zero-byte default. |
+| Nested mutable field replacement | Check the complete current and future values and the one outer PtrInfo. Swap an equal-valued reference, then remove the payload. Prove the updated evidence reaches the owner on resolution. |
 | Raw pointer and wide metadata | Preserve existing executable and spec comparisons, const casts and slice counts. Query metadata without reading the target. A cast alone supplies no authority. |
 | Two different watches on one run | Retain common branches, allocation, tag, extent, count and result. Permit different ancestry bits. Try to branch on the private evidence and require rejection. |
 | Generic and opaque values | Pass a nested reference through a generic identity. Remove transfer evidence from an opaque dependency and block the dependent access. |

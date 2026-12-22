@@ -13,362 +13,115 @@ under a required change is work to verify or implement.
 
 ## Reference values in VIR
 
-**Decision.** Preserve mainline's source types and decorations. Add a typed,
-verification-only value representation before loan instrumentation. Every
-supported path to a reference must produce one value from which the verifier
-can project both the original Verus semantics and the ghost `loans::PtrInfo`.
-The same rule applies to parameters, temporaries, fields, array elements,
-mutable snapshots and results. A variable name is never the identity of a loan.
+Follow [Type and value decorations in Verus VIR](TYPE-AND-VALUE-DECORATIONS.md).
+It defines the source types, typed values, monitor, provenance, lowering
+laws and migration gates. Preserve the source decorations. Build the
+recursive V translation (`vir/src/loan_check/verification_types.rs`)
+before physical instrumentation. Inspect `crate-loan-types.vir` under
+`--log vir`. The existing `LoanValue` path below still serves the physical
+checker until value elaboration and erasure consume the translated VIR. Require the [representation audit](REQUIREMENTS.md#reference-representation-gate)
+before extending contract syntax.
 
-This section is the implementation target. The current tree calls the ghost
-record [`loans::Ptr`](../../vstd/loans.rs#L56). The proposed rename and VIR
-nodes below are still to be implemented. The scope is data references and raw
-data pointers. Leave callable representation and contract extensions for
-separate changes.
+## Stage 2.4a implementation checkpoint
 
-### 1. Why a new type decoration cannot work
+Keep three changes independently testable. Preserve ordinary Verus
+behavior at every step.
 
-Take two distinct locals with equal contents.
+1. **Represent values.** Inspect constructors and projections in the private
+   VIR. Require a typed evidence operand on every constructed reference.
+   Distinguish pending operands from initialized evidence.
+2. **Implement operations.** Supply evidence at inputs and retags. Preserve
+   it through moves, projections, calls and returns. Update the selected
+   current value while preserving the outer evidence and prophecy. Lower
+   the recursive values and check that erasure preserves ordinary behavior.
+   Reject unresolved operands before relying on the new path.
+3. **Add assertions.** Only after establishing the operations, generate
+   the additional monitor obligations over initialized evidence. Test both
+   permitted and rejected accesses, including unsupported operations.
 
-```rust,ignore
-let x = 7u32;
-let y = 7u32;
-let a = &x;
-let b = &y;
-```
+The current operations (`vir/src/loan_check/verification_types/events.rs`)
+are visible in the private VIR. See [stable evidence and changing state](TYPE-AND-VALUE-DECORATIONS.md#stable-evidence-and-changing-state)
+for the supported cases and remaining gaps. Inspect `ghost_events` in
+the loan harness for per-function checks, including the ordering of
+protector ends and caller delivery. These checks complement the ordinary
+SST and AIR tests, which still exercise the legacy checker.
 
-The frontend gives a and b the same decorated type. The ordinary value
-encoding can identify their values. If we declare a solver function
-`info : ordinary_ref -> PtrInfo`, congruence then forces
-`info(a) == info(b)`. Even a perfectly fresh loan generator cannot undo
-that implication. A type argument cannot distinguish two dynamic borrows
-at one site either.
+Start with `vir/src/loan_check/verification_types.rs`
+and `vir/src/loan_check/source_layout.rs`. The
+[query](../../rust_verify/src/query.rs) retains the typed intermediate and
+passes its source layouts to the physical checker. Slice-span checks consume
+the stride from the translated reference. Keep the source element as the
+type argument to symbolic size queries. Do not use a layout fact as evidence
+of initialization, permission or liveness. Run `cargo test -p vir --lib`
+and the `reference_values` tests in the loan harness.
 
-Mainline [translates source types](../../rust_verify/src/rust_to_vir_base.rs#L985)
-using the following constructors. Keep them unchanged for source typing.
+### Legacy physical checker
 
-| Rust | Source VIR, abbreviated | Existing solver representation |
-| --- | --- | --- |
-| `&T` | `Decorate(Ref, None, T)` | Same value sort as T. Shared dereferences are ordinarily implicit. |
-| `&mut T` | `MutRef(T)` | Abstract `Poly` value with current and future projections. |
-| `*mut T` | `Primitive(Ptr, [T])` | A pointer value with its own sort when monomorphic, boxed where required. |
-| `*const T` | `Decorate(ConstPtr, None, Primitive(Ptr, [T]))` | Same underlying pointer sort as the mutable raw pointer. |
+Inspect `crate-loan-values.vir` under `--log vir` to see which parameter,
+initializer, deferred and pattern bindings entered the plan. Check the
+[builder and reconciliation pass](../../vir/src/loan_check/physical/reference_value.rs)
+against the emitted body, then inspect SST and final AIR for both projections.
+A planned binding can fail to lower. Even a matching declaration cannot
+establish that all uses are dominated by the right definition.
 
-The distinction is visible in two separate functions. [`typ_to_air`](../../vir/src/sst_to_air.rs#L149)
-strips decorations when selecting a value sort. [`typ_to_ids`](../../vir/src/sst_to_air.rs#L326)
-can retain them when constructing type identities. Adding dynamic evidence to
-`TypDecoration`, its allocator argument or the type ID would give the wrong
-semantics in both places. Keep trait selection, type equality, source layout,
-type substitution and user-visible diagnostics on the original type.
+Inspect `Aggregate` entries for named constructors and temporary match
+inputs. Look for `Transfer` entries for nested tuple paths on input,
+local and result bindings. Test field reordering with equal payloads and
+compare the published source trees to the independently typed result
+paths. Check that the original pointer qualifier survives extraction of
+the block tail.
 
-For comparison, the pinned upstream sources are [VIR types](https://github.com/verus-lang/verus/blob/462108d3a767b9538586c705bf3e5b523518f6b8/source/vir/src/ast.rs#L231-L396),
-[implicit places](https://github.com/verus-lang/verus/blob/462108d3a767b9538586c705bf3e5b523518f6b8/source/vir/src/ast.rs#L1441-L1476)
-and [mutable borrow lowering](https://github.com/verus-lang/verus/blob/462108d3a767b9538586c705bf3e5b523518f6b8/source/vir/src/ast_to_sst.rs#L4328-L4375).
+For guarded raw transfers, compare each `LoanSource::If` with the Boolean
+formal in the provider. Validate both alternatives against the original
+pointee types and nested lifetimes on publication and import. At calls
+instantiate both the assumed relation and the new summary using the actual
+guard. The binary encoding (`vir/src/ast/loan_sources.rs`) keeps flat
+indices for unconditional transfers. A conditional emits both subtrees,
+then a reserved marker and the guard parameter. Reject missing operands
+and validate the decoded result count against the signature. Check the
+[guarded tests](../../rust_verify_test/tests/loans/reference_values.rs)
+for inversion, composition, tuple correlation and missing exports.
+For branching arguments, inspect the ordered operand bindings and both
+projections of each selected product. The original guard and copied
+payload must survive even when source locations coincide. Reject a
+conditional retag or write until its effects are included in the relation.
+Inspect the final AIR result equation as well as the tag proof. Every
+returned reference or raw pointer must use its saved payload projection.
 
-### 2. The ghost record and its interpretation
+For local reference arrays, inspect the indexed lowering (`vir/src/loan_check/physical/indexed.rs`).
+Check that the SST for `a[i][j]` reads the pointer slot before reading the
+selected target. Inspect the AIR update for `a[i] = r` and `*a[i] = v`.
+Only slot replacement changes the stored evidence. Require one update
+containing the new payload and the new path. A later update through
+the pointer must project both fields from the same preceding array.
+For a reference-valued `if` initializer, find the `Choice` entry and
+compare its source tree with the constructor in each incoming arm.
+Inspect both AIR projections of the joined value. The independent check
+covers branch structure, spans and types. Matching spans alone cannot
+establish provenance. Test a write of equal
+data to a sibling element and to the selected element. The latter must
+invalidate the shared path even when the ordinary postcondition holds.
 
-Rename the ghost record and references to its type in vstd, the monitor,
-transfer helpers and fixtures. Keep [`Primitive::Ptr`](../../vir/src/ast.rs#L317)
-and [`raw_ptr::PtrData<T>`](../../vstd/raw_ptr.rs#L91) unchanged. Use
-`info` for the whole record and `tag` for the dynamic identity within it.
-The following layout preserves the existing monitor operations.
+For mutable local records (`rust_verify_test/tests/loans/fixtures/reference_values/stored_pair.rs`),
+check the declared field identity even when constructor order differs.
+Compare the planned and emitted replacements with the exact holder and
+field projection. For direct shared dereferences the AIR check must use
+both fields of the same product version after a branch. This does not
+yet prove that every replacement is dominated by the intended guard.
 
-```text
-PtrInfo {
-    tag: Loan, alloc: Loan,
-    lo: int, hi: int, alo: int, ahi: int,
-    under: bool, under_t: bool
-}
-```
+For local reborrows (`rust_verify_test/tests/loans/fixtures/reference_values/alias_chain.rs`),
+inspect the Storage entries linking the two receivers to one owner.
+Keep the receiver's slot access and the loaded pointer's target access
+distinct. Check that the stored payload comes from the writing receiver's
+updated current projection. Retain resolution statements when recognizing
+the borrow inside EvalAndResolve. Exercise both a stale receiver and a
+stale target in the mode without lifetime checking.
 
-| Component | Who chooses it | Stability |
-| --- | --- | --- |
-| `tag` | Allocation or retag event | Same dynamic name for this occurrence in a shared execution. |
-| `alloc` | Allocation event | Stable across projection. Reuse of an address needs a fresh identity. |
-| `[lo,hi)` | Referent offset and layout including dynamic length | Changes with the designated place. |
-| `[alo,ahi)` | Backing allocation | Survives a subslice or field projection within the allocation. |
-| `under`, `under_t` | Interpretation of the path for the fixed watch I | May differ across watches of the **same** reference. |
-
-There are three different logical objects. `Loan` names a node. The public
-`Tag` is an opaque observation consumed by checked clauses. `PtrInfo` is
-the internal evidence for that pointer under I. Do not store a second Tag
-beside the record. Compile `below_tags(tag(c),tag(p))` from the two original
-paths before ordinary value simplification. The internal ancestry predicate
-needs more information than the two name fields alone.
-
-For one execution, fix shared branch choices, names of visible allocations
-and loans, ordinary values, geometry and metadata. Then quantify over
-`I = (allocation, byte, W, T)`. In each instance the wrapper contains
-`info_I`. For a child k derived from q on the same designated range,
-
-```text
-child.info_I.tag     = k
-child.info_I.under   = q.info_I.under   || k == W
-child.info_I.under_t = q.info_I.under_t || k == T
-```
-
-This is a relation between executions of the encoding. A solver query for
-one watch needs no global map of all watches. Shared outputs must still have
-a common witness. The contract cannot select an allocation, a returned branch
-or a stored origin by testing a local bit. Permissions, protector flags and
-histories live in the changing `Mon`. Copies of a reference must consult
-the current monitor on each use.
-
-### 3. Required VIR interface
-
-Use a single verification type constructor `TypX::LoanValue(source: Typ)`.
-Write `V(S)` for it and `O(S)` for the ordinary Verus representation of S.
-The source type includes its decorations. In the verification copy, normalize
-`V(S)` to `O(S)` only when S is known to contain no pointer evidence.
-An unresolved type parameter does not justify this optimization.
-
-Derive the four wrapper kinds from the original outer constructor before
-calling any helper that strips decorations. Treat a const raw pointer as one
-raw value. Never wrap its inner primitive a second time. Keep all unrelated
-decorations, including `Tracked` and `Ghost`, on the appropriate source path.
-Only wrap actual reference-bearing data. Compiler-generated monitor values
-and evidence fields are outside the translation.
-
-The names below specify the proposed typed interface. Each operation is a
-compiler node or checked builder with a single lowering. Only the compiler
-can construct an arbitrary wrapper or access its internal evidence.
-
-```text
-SharedNew    (V(T), PtrInfo)                 -> V(&T)
-SharedValue  (V(&T))                         -> V(T)
-MutNew       (V(T), fresh future, PtrInfo)   -> V(&mut T)
-MutCurrent   (V(&mut T))                     -> V(T)
-MutFuture    (V(&mut T))                     -> V(T)
-MutUpdate    (V(&mut T), V(T))               -> V(&mut T)
-RawNew       (O(R), PtrInfo)                 -> V(R)       R = *mut T or *const T
-RawValue     (V(R))                          -> O(R)
-RefInfo      (V(S))                          -> PtrInfo    S = any of the four
-Erase        (V(S))                          -> O(S)       S = any supported type
-```
-
-`MutCurrent` and `MutFuture` extend the [existing projections](../../vir/src/ast.rs#L530).
-Use `RefInfo` as the common projection, including for mutable references.
-An entry snapshot saves the whole incoming wrapper. `old` selects that
-snapshot. `final` uses the existing prophecy rules. Neither permits reading
-a future tag as a current permission. Do not expose the private constructors,
-future evidence or watch bits as ordinary spec functions.
-
-Add handling in typed visitors, substitution, simplification, mode-sensitive
-validation, pretty printing and the VIR to SST translation. Require the
-source type of a projection to match the wrapper. Reject `RefInfo` on an
-ordinary value, a bare tag, an inactive enum field or a missing producer.
-Preserve source spans on every generated guard. Keep `DerefMut` and the
-fork's [`DerefValue`](../../vir/src/ast.rs#L1483) until the corresponding
-access has been classified. Distinguish a pure spec projection from a
-Rust load through the same syntax.
-
-#### Constructor and projection laws
-
-Use definitional projections when lowering to products. The equations below
-are proof obligations for any optimized encoding. Quantify over well-formed
-inputs with justified origins only. Constructor calls here are internal
-proof terms. They do not perform a second borrow or memory access.
-
-```text
-SharedValue(SharedNew(v,p)) = v
-RefInfo(SharedNew(v,p))     = p
-RawValue(RawNew(r,p))       = r
-RefInfo(RawNew(r,p))        = p
-MutCurrent(MutNew(v,f,p))   = v
-MutFuture(MutNew(v,f,p))    = f
-RefInfo(MutNew(v,f,p))      = p
-
-MutCurrent(MutUpdate(m,v))  = v
-MutFuture(MutUpdate(m,v))   = MutFuture(m)
-RefInfo(MutUpdate(m,v))     = RefInfo(m)
-```
-
-Here f names the prediction allocated by mutable borrow lowering. The
-source program cannot choose it. Treat `MutNew` as a binding with a fresh
-result subject to these equations. Do not postulate an ordinary mutable
-constructor for arbitrary v and f. Preserve the restrictions on prophetic
-expressions in [mode checking](../../vir/src/modes.rs).
-
-### 4. Concrete lowering without changing ordinary equality
-
-Use one typed VIR value per binding. At lowering time represent it as a
-private product of its ordinary value and evidence. This product is an
-implementation detail of `LoanValue`. A source tuple pattern cannot destructure
-it. The following equations specify the evidence type E recursively.
-
-```text
-V(S)                 lowers to (O(S), E(S))
-E(scalar)            = unit
-E(&T)                = (PtrInfo, E(T))
-E(&mut T)            = (PtrInfo, MutRef<E(T)>)
-E(*mut T)            = PtrInfo
-E(*const T)          = PtrInfo
-E((A,B))             = (E(A), E(B))
-E(struct D)          = record of evidence for D's fields
-E(enum D)            = same active variant with evidence for its fields
-E([T; n]) or E([T])  = indexable evidence with the same logical length
-```
-
-Drop unit components when safe, including the inner mutable evidence for
-a scalar referent. The ordinary component of `V(&mut T)` remains mainline's
-abstract `MutRef<O(T)>`. The nested evidence component carries the current
-and future evidence for **pointers stored in T**. Both projections use the
-same borrow and resolution events. The outer PtrInfo is independent of the
-nested update. This factoring avoids rebuilding an ordinary mutable reference
-from its current and future values, which mainline does not guarantee is
-possible.
-
-For a shared reference, `SharedValue` combines the ordinary shared value
-with its nested evidence. For mutable m with representation
-`(u, (p, h))` and replacement value `(v, e)`, the rules are
-
-```text
-MutCurrent(m)          = (current(u), current(h))
-MutFuture(m)           = (future(u),  future(h))
-RefInfo(m)             = p
-MutUpdate(m, (v,e))    = (update_current(u,v), (p, update_current(h,e)))
-Erase(m)               = u
-```
-
-For a scalar m, h disappears. A write to its pointee leaves p unchanged.
-Assigning a different reference to m replaces u and p together. For a
-shared reborrow of a projected place, derive the child from the selected
-parent's information and pair it with the saved projected value. Never
-copy a parent's identity merely because the child span is equal.
-
-Apply the [existing update axioms](../../vir/src/prelude.rs#L258) to the
-ordinary component. Generate typed instances for private evidence or
-equivalent projection equations. At the original [resolution point](../../vir/src/resolve_axioms.rs#L143)
-join current and future for **both** u and h. The compiler must justify
-that the same borrow has resolved before adding either equality. Never
-resolve h early because it is ghost data. When borrowing a place, initialize
-both currents from its one saved value and route both futures back to that
-place at the original second phase. Preserve two-phase receiver evaluation
-order. A reborrow gets its own new child and coupled prediction for the
-subplace. Resolution changes no protector or loan permission by itself.
-
-Maintain a well-formedness relation between O and E. Match discriminants,
-lengths, type substitutions, pointer geometry and initialization. At
-construction, copy, argument binding and result delivery prove preservation
-of that relation. At a branch select both components with the same saved
-guard. Do not pair a nondeterministically chosen evidence value with a
-known payload. Only expose evidence from a checked producer or a justified
-boundary assumption.
-
-### 5. Erasure is the compatibility test
-
-For each supported operation op, on every execution admitted by its checks,
-require the following commuting diagram, including effects on the ordinary
-store and the returned value.
-
-```text
-       V(inputs)    ── instrumented op under I ──► V(outputs)
-           │                                           │
-         Erase                                       Erase
-           │                                           │
-           ▼                                           ▼
-       O(inputs)    ───── ordinary Verus op ─────► O(outputs)
-```
-
-For nondeterministic operations require each erased extended outcome to
-be an allowed ordinary outcome with the same visible choices. Check that
-admitted executions are covered separately. Throwing away every execution
-would otherwise pass the diagram vacuously. This is a design obligation.
-The Lean monitor proofs assume supplied events and do not establish this
-compiler property.
-
-Ordinary equality, spec function arguments, triggers, hashing by source
-type, trait selection and ordinary imported interfaces use the appropriate
-original projection. Keep wrapped values available for later uses. Never
-use equality of erased values to rewrite an information projection. Internal
-equality of two full wrappers is stronger and private. In particular,
-`a == b` in the opening example gives no identity between their loan names.
-Never expose equality of full private products as source-level structural
-equality, even when they occur inside a datatype.
-
-Keep the [raw pointer view](../../vstd/raw_ptr.rs#L187) on the ordinary
-component. Preserve executable comparison of address and metadata and the
-existing specification rules for abstract provenance. Do not equate
-`raw_ptr::Provenance` with a loan name or assume distinct loan names imply
-different addresses. A qualifier cast preserves the information record.
-A wide-pointer cast must also account for any metadata change. A raw pointer
-may be null, dangling or outside its allocation. Construction grants no
-liveness or read access. For a raw origin with no justified PtrInfo, keep
-ordinary verification available and report unsupported loan coverage at
-the first operation requiring that evidence. Never invent a live root.
-A general representation of exposed or unknown provenance is future work.
-
-### 6. Follow one nested update end to end
-
-Take `m: &mut Slot` with a field `item: Option<&u32>` and a counter. The
-old and new referenced integers are both 7. P denotes the outer PtrInfo.
-A and B are the actual stored paths after the relevant retags.
-
-```text
-                                  ordinary current     current evidence
-before                            (0, Some(7))          ((), Some(A))
-m.count = 1                       (1, Some(7))          ((), Some(A))
-m.item = Some(b)                  (1, Some(7))          ((), Some(B))
-m.item = None                     (1, None)             ((), None)
-
-outer info throughout             P
-both future projections           unchanged by each update
-```
-
-Resolve the destination place once. Evaluate the RHS in Rust order.
-Check the slot write through P over the field's byte interval. Rebuild
-the complete selected field and enclosing current payload in the same
-step. A later match checks the slot through P and selects the corresponding
-evidence arm. A read through the loaded path uses B or its justified child.
-The `None` arm cannot project a path. An alias of the old payload keeps A,
-subject to the current monitor. Equality of the two integers is irrelevant.
-
-For recursive datatypes, memoize the evidence declaration before visiting
-recursive fields. Preserve indirection at recursive edges. Do not expand a
-raw pointee. For generics pass a private evidence type parameter alongside
-the unchanged source parameter, instantiate it consistently and preserve
-it through boxing and unboxing. An opaque imported type needs a certified
-transfer interface. Missing evidence blocks dependent verification.
-
-### 7. Pass order and migration gates
-
-1. **Rename and baseline.** Rename the existing loan record to PtrInfo and
-   update all ghost signatures, tests and serialization consumers in one
-   patch. Rebuild vstd and imported fixtures. Verify unchanged semantics.
-2. **Capture source facts.** Retain source types, dereferences, layout,
-   move paths, evaluation order and resolution points through mode and
-   resource checking. Freeze or remap their node identities before rewriting.
-   Do not feed private products back into Rust ownership or lifetime analysis.
-3. **Build typed values.** In the loan verification copy, elaborate signatures,
-   parameter bindings, constructor results, places, aggregates and returns
-   before the physical monitor pass. Use explicit evidence inputs for
-   boundary values. Represent a pending retag as a typed producer whose
-   guard, fresh name and successor the monitor pass must supply. No unbound
-   producer may survive to SST.
-4. **Instrument.** Start with the four leaf kinds, then fields, variants,
-   indexed places and generic transfers. Make reads, stores, contracts
-   and calls consume `RefInfo` of the saved operand. Do not re-evaluate a
-   place. Bind provider exit before delivery and create the caller child
-   only at the delivery event. Keep actuals, result, outgoing stores and
-   monitor in one transition.
-5. **Lower and compare.** Expand the typed operations into private products
-   before ordinary solver lowering. Check [SST updates](../../vir/src/ast_to_sst.rs#L4364),
-   [AIR reconstruction](../../vir/src/sst_to_air.rs#L2269), nested resolution
-   and the original source-level equality. Verify no executable fields,
-   extra executable calls or ABI changes.
-6. **Retire migration paths.** [Late packing](../../vir/src/loan_check/physical/reference_value.rs#L30)
-   currently requires a companion `loan_tag%` local. [Stored fields](../../vir/src/loan_check/physical/stored.rs)
-   and [variants](../../vir/src/loan_check/physical/variants.rs) also have
-   specialized handling. Remove each dependency once its consumers use
-   the typed path. Temporary solver variables are fine. Reconstructing a
-   reference's identity from a local name is forbidden on migrated paths.
-
-Require a VIR dump **before** physical instrumentation showing a typed
-producer and projection for each supported kind. Require SST and AIR after
-lowering to demonstrate preservation. Seeing a tuple in final SST alone
-does not meet this gate. Run the [reference regressions](../../rust_verify_test/tests/loans/reference_values.rs)
-and [independent review checks](REQUIREMENTS.md#reference-representation-gate)
-before expanding entry syntax. Record unsupported operations explicitly.
+Continue with typed evidence for outstanding temporary and nested
+occurrences, movable aliases, effectful indices and joins. Verify the
+selected origin on every incoming edge. Keep Rust resource paths intact through move checking.
+Independently inventory implicit effects before erasure. A declaration count
+cannot establish that each access, release or drop was checked.
 
 ## Stage 2.3 implementation checkpoint
 
@@ -397,7 +150,7 @@ timing. Any stronger requirement needs its own discharge rule.
 | Change | Where to start | Completion evidence |
 | --- | --- | --- |
 | Capture a requirement on a named shared scalar parameter | [Context validation](../../vir/src/loan_check/surface.rs#L157), [contract extraction](../../vir/src/loan_check/public_spans.rs#L9) | Reject invalid uses at the offending expression. Preserve ordinary value clauses. |
-| Check one entry state on both sides | [Physical entry](../../vir/src/loan_check/physical.rs#L568), [monitor predicates](../../vstd/loans.rs#L226) | The consumer asserts the instantiated requirement before entry retags. The provider uses it only at the matching boundary. |
+| Check one entry state on both sides | [Physical entry](../../vir/src/loan_check/physical.rs#L568), [monitor predicates](../../vstd/loans.rs#L234) | The consumer asserts the instantiated requirement before entry retags. The provider uses it only at the matching boundary. |
 | Transport checked evidence | [Verifier export](../../rust_verify/src/verifier.rs#L2712), [signature recording](../../rust_verify/src/loan_signature.rs#L136) | A separately compiled client succeeds with the evidence and loses its dependent proof without it. |
 | Exercise composition | [Clause tests](../../rust_verify_test/tests/loans/clauses.rs), [modular tests](../../rust_verify_test/tests/loans/modular.rs) | Forward through another function. Discard a result. Check the following read. Inspect all three sites in SST. |
 
@@ -418,8 +171,8 @@ matching source text. Keep binder scope and variance. Never manufacture a
 lender by finding the first compatible lifetime. Reject an unknown layout
 before issuing a width-dependent proof.
 
-Represent a contract over ordinary inputs X, outputs Y, fixed watch I and
-snapshots M and N. Use typed nodes with the following information. These are
+Represent the transition `(V, M) → (V', M')` over shared values and monitor
+snapshots for a fixed watch I. Use typed nodes with the following information. These are
 logical fields, independent of the chosen Rust struct names.
 
 | Field | Contents |
@@ -430,8 +183,12 @@ logical fields, independent of the chosen Rust struct names.
 | Evidence | Declaring item, checked interface version, trust status, source spans and proof dependencies. Keep diagnostic identifiers out of logical equality. |
 
 Build one formula representation for authored clauses, inferred summaries and
-imported contracts. Supply projections, conjunction, shared guards, sequencing,
-resource transfer, local witnesses and event relations. Keep terms typed by
+imported contracts. Expose read-only ghost observations and predicates in
+ordinary contracts. Bind `loans::monitor()` to the unique state variable
+at the observation point and its `old` form to the saved input. Track
+watch dependence through user-defined spec functions and imports.
+Sequencing, implicit operations and private intermediate witnesses belong
+to compiler lowering. The public language has no event scripts. Keep terms typed by
 observation point. Resolve aliases before testing the grammar. Keep a stable
 mapping from formal path to actual operand. A pointer argument may occur
 twice. Both occurrences refer to the saved actual with their own ordered
@@ -496,23 +253,23 @@ Extend [the physical pass](../../vir/src/loan_check/physical.rs) after mode
 checking and resolution inference. Use the source operation's span on each
 assertion. Save operands once. Emit guard and successor from identical
 pre-state temporaries, in that order. Keep the fixed tuple (allocation,
-byte, W, T) unchanged even across calls. Never reset it to make a proof pass.
+byte, L, P) unchanged even across calls. Never reset it to make a proof pass.
 
 | Event | Required steps |
 | --- | --- |
 | Owner begins | Allocate a fresh dynamic name. Bind owner PtrInfo. Assert `fresh_ok` then apply `after_alloc`. Track active owners by scope. Repeated visits to a site need distinct names. |
-| Read or write | Compute the complete projected span, assert `access_ok`, then use `after_access`. On a hit the W bit selects own or foreign and the T bit controls history. An equal-value store is still a write. |
+| Read or write | Compute the complete projected span, assert `access_ok`, then use `after_access`. On a hit the L bit selects own or foreign and the P bit controls history. An equal-value store is still a write. |
 | Borrow or argument retag | Compute the new span and initial permission for the watched byte. Assert `borrow_ok`, use `borrowed` and construct `child` from the same parent, name and incoming monitor. Set protection for the required call argument. |
 | Two-phase receiver | Preserve the reservation point before evaluating later arguments. Distinguish the Rust activation point and the Tree Borrows event that first writes. Never insert a synthetic write merely for taking a mutable reference. |
 | Transfer or reborrow | Follow explicit event semantics. Never replay a creation read while projecting a value. Preserve the incoming path on a pure transfer. |
 | Exit | Save the result before destroying locals. Process departing owners in reverse order at the appropriate scope. Apply each required `leave_ok` and `end_access` while all protectors of this frame remain live. Then `unprotect` this frame only. |
 | Storage ends | Prove ownership and full range. Check `dealloc_ok` before `after_dealloc`. Do not equate dropping a pointer slot with freeing its target. |
 
-Track `ws, wacc, wprot` and `ta, tmade, tprot, tabove, tcell` independently.
-When W is created set `tabove` from its parent's T bit. A release may affect
-a competing W created after the last write through T. Preserve that earlier
+Track `loan_permission, loan_accessed, loan_protection` and `protector_history, protector_created, protector_active, protector_above_loan, protector_is_cell` independently.
+When L is created set `protector_above_loan` from its parent's P bit. A release may affect
+a competing L created after the last write through P. Preserve that earlier
 history. The [protector proof](lean/Protectors.lean) uses a family invariant.
-Do not assume that every single choice of T precisely simulates release.
+Do not assume that every single choice of P precisely simulates release.
 
 ### Heap and tracked resources
 
@@ -529,7 +286,31 @@ and disposal rights separately. Prove destructor effects, consume matching
 ownership on free and end affected loans. Address reuse needs a distinct
 identity. Test dangling copies, protected disposal, repeated free and
 conditional ownership transfer. Keep this extension outside the first
-reader patch. The current protector theorem omits these events.
+reader patch. The disposal proof (`docs/loans/lean/Deallocation.lean`) handles one
+allocation with ordinary bytes. The shared liveness guard is mandatory
+even if its byte domain is empty. The allocation-wide policy assumes a
+nonempty domain and consistent protection across bytes.
+
+At entry, capture immutable protector strength with the fresh tag.
+Consult [Miri's retag policy](https://github.com/rust-lang/miri/blob/master/src/borrow_tracker/tree_borrows/mod.rs)
+to decide whether protection applies. For protected Box arguments record
+weak, for protected references record strong. The monitor stores this
+distinction in `loan_protection` on L. Both
+kinds participate in ordinary accesses and end accesses. A provider cannot
+choose the strength at disposal. Preserve it across calls and moves.
+Reject unsupported retag cases and disposal through unmodeled paths.
+
+For the Miri target, check the full write under all protectors first.
+On ordinary bytes reject a still-protected strong L if the write's
+**output** log says seen. This includes the first own write. Only then
+retire the tree. Keep liveness correlated with every outcome. Never try
+to release an already retired tree. See `free_iff` and `modular_sound`.
+The [Rocq artifact](https://doi.org/10.5281/zenodo.15002703) uses a
+different second guard. In `simuliris/theories/tree_borrows/bor_semantics.v`
+compare `pointer_kind_to_strength`, `memory_deallocate` and `DeallocIS`.
+The proof of `history_event` preserves the equivalence of Active and a
+recorded write for protected tags starting with consistent history.
+Equivalence of the ancestor traversal still needs a separate argument.
 
 ## 4. Check the provider and instantiate the call
 
@@ -567,11 +348,11 @@ and freshness arguments exist.
 
 ```text
 evaluate actuals exactly once, including their access checks
-save X and M at the agreed boundary
-assert Entry(I, X, M)
-choose arbitrary allowed shared Y and local N
-assume Exit(I, X, M, Y, N) from checked evidence
-install outgoing stores, ownership and N together
+save V and M at the agreed boundary
+assert Entry(I, V, M)
+choose arbitrary allowed shared V' and local M'
+assume Exit(I, V, M, V', M') from checked evidence
+install outgoing stores, ownership and M' together
 check required delivery retags and continue
 ```
 
